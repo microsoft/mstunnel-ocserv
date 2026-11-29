@@ -55,9 +55,11 @@ static unsigned int recv_from_new_fd(struct worker_st *ws, struct dtls_st *dtls,
 	int saved_fd, ret;
 	UdpFdMsg *saved_tmsg;
 
-	/* don't bother with anything if we are on uninitialized state */
-	if (dtls->dtls_session == NULL || dtls->udp_state != UP_ACTIVE)
-		return 1;
+	/* a record that is not a ClientHello can only continue an
+	 * established session (REQ-WORKER-NET-007) */
+	if (dtls->dtls_session == NULL ||
+	    (dtls->udp_state != UP_ACTIVE && dtls->udp_state != UP_INACTIVE))
+		return 0;
 
 	saved_fd = dtls->dtls_tptr.fd;
 	saved_tmsg = dtls->dtls_tptr.msg;

@@ -604,12 +604,12 @@ VPN session's connection has no `tls` ULP and the tunnel carries traffic.
 
 ### REQ-WORKER-NET-007: Ended, failed or replaced DTLS sessions leave no watcher or open socket behind
 
-**Requirement:** When a DTLS session reaches EOF, fails its handshake, or is replaced, the worker MUST stop its watcher and close associated socket.
+**Requirement:** When a DTLS session reaches EOF, fails its handshake, fails with a DTLS error (REQ-WORKER-NET-009), or is replaced, the worker MUST stop its watcher and close associated socket. A UDP socket that main forwards without a ClientHello (`hello = 0`) carries records of an existing session; the worker MUST close it unless the active DTLS session is established (`UP_ACTIVE` or `UP_INACTIVE`) and decrypts the socket's first record, so that the records a client keeps sending after its session ended do not leave a socket behind.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-vpn.c:dtls_mainloop()
-**Acceptance:** local — (a) Confirm by code inspection that the watcher is stopped and its associated socket is closed when `gnutls_record_recv_packet()` returns `0` (EOF) and when the DTLS handshake fails. (b) Connect a client to the server and verify the DTLS session is successfully established. Force a DTLS disconnection while preserving the TCP session (e.g., by blocking the UDP port on the firewall). Wait for the client to establish a new DTLS session. Confirm with `lsof -p <ocserv-worker-pid>` that the worker holds only one open UDP file descriptor.
-**Links:** —
+**Source:** src/worker-vpn.c:dtls_mainloop(), dtls_stop(), dtls_fail(); src/worker-misc.c:recv_from_new_fd()
+**Acceptance:** local — (a) Confirm by code inspection that the watcher is stopped and its associated socket is closed when `gnutls_record_recv_packet()` returns `0` (EOF), when the DTLS handshake fails, and in `dtls_fail()`. CI (TUN) — `tests/test-dtls-error-fallback`: (b) after the server's DTLS session fails, while the client still sends DTLS records, the server logs that it discarded the forwarded UDP socket and the worker holds no UDP socket (`ss -uanp`); (c) after the client establishes a new DTLS session, the worker holds only one UDP socket.
+**Links:** REQ-WORKER-NET-009
 
 ### REQ-WORKER-NET-008 — A full-tunnel session is told to send all DNS queries through the VPN
 
@@ -646,6 +646,16 @@ although `doc/sample.config` has described `true` as the default for a
 default route since the option was added. An explicit
 `tunnel-all-dns = false` has no effect on a full tunnel.
 **Links:** REQ-CONFIG-CFG-013, REQ-PROTO-CONN-007
+
+### REQ-WORKER-NET-009: A DTLS error ends only that DTLS session; the VPN session continues over CSTP
+
+**Requirement:** DTLS is a supplementary channel next to CSTP. When a fatal GnuTLS error occurs on a DTLS session — while sending data, a DPD request or a DPD response, while receiving, or in a rehandshake — or a client requests a DTLS rehandshake sooner than half of `rekey-time` after the last one, or the setup of a new DTLS session fails, the worker MUST end that DTLS session only (REQ-WORKER-NET-007) and MUST NOT terminate the VPN session. Packets that would have used that DTLS session MUST be sent over CSTP, and the worker MUST accept a new DTLS session from the client. A data packet whose DTLS send failed MUST be sent over CSTP instead of being dropped. Errors on the CSTP session or the TUN device, and a client disconnect, terminate the VPN session as before.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:dtls_fail(), dtls_mainloop(), tun_mainloop(), periodic_check(), parse_data(), dtls_watcher_cb()
+**Acceptance:** CI (TUN) — `tests/test-dtls-error-fallback`: (a) with an established DTLS session, make the server's UDP sends fail (`nft` drop on output, `sendto()` returns `EPERM`); the worker's ID in `occtl show user` is unchanged and pings through the tunnel succeed; (b) after the drop rule is removed, the client establishes a new DTLS session in the same worker. local — confirm by code inspection that the too-early rehandshake and the DTLS setup failure paths in `dtls_mainloop()`, and a failed send of a DTLS DPD response in `parse_data()`, end only the DTLS session.
+**Note:** before this requirement these errors terminated the worker, and with it the CSTP connection (#774).
+**Links:** REQ-WORKER-NET-007
 
 ## Completeness notes
 

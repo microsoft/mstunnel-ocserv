@@ -145,6 +145,8 @@ static void set_net_priority(worker_st *ws, int fd, int priority);
 static void set_socket_timeout(worker_st *ws, int fd);
 
 static void link_mtu_set(worker_st *ws, struct dtls_st *dtls, unsigned int mtu);
+static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
+		     int err);
 
 static int test_for_tcp_health_probe(struct worker_st *ws);
 
@@ -1551,9 +1553,8 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 		ws->buffer[0] = AC_PKT_DPD_OUT;
 
 		ret = dtls_send(DTLS_ACTIVE(ws), ws->buffer, data_mtu + 1);
-		DTLS_FATAL_ERR_CMD(ret, exit_worker_reason(ws, REASON_ERROR));
-
-		if (now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
+		if (dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret) == 0 &&
+		    now - ws->last_msg_udp > DPD_MAX_TRIES * dpd) {
 			oclog(ws, LOG_ERR,
 			      "have not received UDP message or DPD for very long; disabling UDP port");
 			DTLS_ACTIVE(ws)->udp_state = UP_INACTIVE;
@@ -1671,6 +1672,29 @@ static void dtls_stop(struct dtls_st *dtls)
 	}
 }
 
+/* DTLS only supplements CSTP: a fatal error ends the DTLS session, its
+ * traffic goes over CSTP, and the client may set up a new DTLS session
+ * (REQ-WORKER-NET-009). Returns 1 if the session was ended, 0 otherwise.
+ */
+static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
+		     int err)
+{
+	if (err >= 0 || gnutls_error_is_fatal(err) == 0)
+		return 0;
+
+	if (err == GNUTLS_E_FATAL_ALERT_RECEIVED)
+		oclog(ws, LOG_ERR, "error in DTLS %s: %s: %s", op,
+		      gnutls_strerror(err),
+		      gnutls_alert_get_name(
+			      gnutls_alert_get(dtls->dtls_session)));
+	else
+		oclog(ws, LOG_ERR, "error in DTLS %s: %s", op,
+		      gnutls_strerror(err));
+
+	dtls_stop(dtls);
+	return 1;
+}
+
 /* Returns 1 if a DTLS record was read, 0 if none was, and a negative value
  * on error. */
 static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
@@ -1687,7 +1711,10 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 		oclog(ws, LOG_TRANSFER_DEBUG, "received %d byte(s) (DTLS)",
 		      ret);
 
-		DTLS_FATAL_ERR_CMD(ret, exit_worker_reason(ws, REASON_ERROR));
+		if (dtls_fail(ws, dtls, "receive", ret)) {
+			ret = 0;
+			goto cleanup;
+		}
 
 		if (ret == 0) {
 			oclog(ws, LOG_INFO,
@@ -1698,8 +1725,9 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 			    tnow->tv_sec - dtls->last_dtls_rehandshake <
 				    WSRCONFIG(ws)->rekey_time / 2) {
 				oclog(ws, LOG_INFO,
-				      "client requested DTLS rehandshake too soon");
-				ret = -1;
+				      "client requested DTLS rehandshake too soon; ending the DTLS session");
+				dtls_stop(dtls);
+				ret = 0;
 				goto cleanup;
 			}
 
@@ -1746,7 +1774,8 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 	case UP_SETUP:
 		ret = setup_dtls_connection(ws, dtls);
 		if (ret < 0) {
-			ret = -1;
+			dtls_stop(dtls);
+			ret = 0;
 			goto cleanup;
 		}
 
@@ -1758,20 +1787,8 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 	case UP_HANDSHAKE:
 hsk_restart:
 		ret = gnutls_handshake(dtls->dtls_session);
-		if (ret < 0 && gnutls_error_is_fatal(ret) != 0) {
-			if (ret == GNUTLS_E_FATAL_ALERT_RECEIVED)
-				oclog(ws, LOG_ERR,
-				      "error in DTLS handshake: %s: %s",
-				      gnutls_strerror(ret),
-				      gnutls_alert_get_name(gnutls_alert_get(
-					      dtls->dtls_session)));
-			else
-				oclog(ws, LOG_ERR,
-				      "error in DTLS handshake: %s",
-				      gnutls_strerror(ret));
-			dtls_stop(dtls);
+		if (dtls_fail(ws, dtls, "handshake", ret))
 			break;
-		}
 
 		if (ret == GNUTLS_E_LARGE_PACKET) {
 			/* adjust mtu */
@@ -1999,9 +2016,6 @@ static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
 			dtls_to_send.data[7] = dtls_type;
 			ret = dtls_send(DTLS_ACTIVE(ws), dtls_to_send.data + 7,
 					dtls_to_send.size + 1);
-			DTLS_FATAL_ERR_CMD(
-				ret, exit_worker_reason(ws, REASON_ERROR));
-
 			if (ret == GNUTLS_E_LARGE_PACKET) {
 				mtu_not_ok(ws, DTLS_ACTIVE(ws));
 
@@ -2011,6 +2025,10 @@ static int tun_mainloop(struct worker_st *ws, struct timespec *tnow)
 			} else if (ret >= 1 + DATA_MTU(ws, ws->link_mtu) &&
 				   WSRCONFIG(ws)->try_mtu != 0) {
 				mtu_ok(ws, DTLS_ACTIVE(ws));
+			} else {
+				/* a failed session is no longer UP_ACTIVE, so
+				 * the packet is sent over CSTP below */
+				dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret);
 			}
 		}
 
@@ -2898,6 +2916,7 @@ static int parse_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 				oclog(ws, LOG_TRANSFER_DEBUG,
 				      "received DTLS DPD; error in sending response: %s",
 				      gnutls_strerror(ret));
+				dtls_fail(ws, DTLS_ACTIVE(ws), "send", ret);
 			} else {
 				oclog(ws, LOG_TRANSFER_DEBUG,
 				      "received DTLS DPD; sent response (%d bytes)",

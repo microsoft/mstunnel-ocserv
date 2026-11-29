@@ -1,0 +1,185 @@
+#!/bin/bash
+#
+# Copyright (C) 2026 Nikos Mavrogiannopoulos
+#
+# This file is part of ocserv.
+#
+# ocserv is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License as published by the
+# Free Software Foundation; either version 2 of the License, or (at
+# your option) any later version.
+#
+# ocserv is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# REQ-WORKER-NET-009, REQ-WORKER-NET-007 (#774): when sending on the
+# DTLS session fails, the worker ends that DTLS session only; the VPN
+# session stays in the same worker over CSTP, and the client can
+# establish a new DTLS session.
+#
+# Method: with DTLS established, drop the server's outgoing UDP with nft,
+# so that sendto() fails with EPERM, and ping through the tunnel so that
+# the worker sends a reply over DTLS. The worker's ID must not change, and
+# the sockets main forwards with the client's further DTLS records must be
+# closed. Once the rule is removed the client must establish a new DTLS
+# session in that worker, which then holds a single UDP socket.
+
+OCCTL="${OCCTL:-../src/occtl/occtl}"
+SERV="${SERV:-../src/ocserv}"
+srcdir=${srcdir:-.}
+PIDFILE=ocserv-pid.$$.tmp
+CLIPID=oc-pid.$$.tmp
+OUTFILE=dtls-error-fallback.$$.tmp
+OCCTL_SOCKET=./occtl-dtls-error-fallback-$$.socket
+NFT_TABLE=ocserv_dtls_fail_$$
+PATH=${PATH}:/usr/sbin
+
+. "$(dirname "$0")"/common.sh
+
+eval "${GETPORT}"
+
+if test "$(id -u)" != "0"; then
+	echo "This test must be run as root"
+	exit 77
+fi
+
+if ! command -v nft >/dev/null 2>&1; then
+	echo "This test requires nft"
+	exit 77
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+	echo "This test requires jq"
+	exit 77
+fi
+
+function finish {
+	echo " * Cleaning up..."
+	test -n "${CMDNS2}" && ${CMDNS2} nft delete table inet ${NFT_TABLE} >/dev/null 2>&1
+	cleanup_client_server
+	if test "$VERBOSE" = 1 && test -f "${OUTFILE}"; then
+		cat "${OUTFILE}"
+	fi
+	rm -f "${OUTFILE}"
+}
+trap finish EXIT
+
+. "$(dirname "$0")"/random-net.sh
+. "$(dirname "$0")"/ns.sh
+
+set +e
+
+update_config dtls-error-fallback.config
+${CMDNS2} ${SERV} -p ${PIDFILE} -f -c ${CONFIG} -d 3 >${OUTFILE} 2>&1 & PID=$!
+
+sleep 3
+
+worker_id() {
+	${OCCTL} -s "${OCCTL_SOCKET}" -j show user test 2>/dev/null | jq -r '.[0].ID' 2>/dev/null
+}
+
+dtls_handshakes() {
+	grep -c "DTLS handshake completed" "${OUTFILE}"
+}
+
+# wait_for COND SECONDS: run COND every second until it succeeds
+wait_for() {
+	local i
+	for i in $(seq 1 "$2"); do
+		eval "$1" && return 0
+		sleep 1
+	done
+	return 1
+}
+
+echo " * Connecting to ${ADDRESS}:${PORT}..."
+echo "test" | ${CMDNS1} ${OPENCONNECT} \
+	${ADDRESS}:${PORT} \
+	-u test \
+	--passwd-on-stdin \
+	--servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= \
+	-s "${srcdir}/scripts/vpnc-script" \
+	--pid-file="${CLIPID}" \
+	-b
+if test $? != 0; then
+	fail $PID "FAIL: could not connect to the server"
+fi
+
+if ! wait_for 'test "$(dtls_handshakes)" -ge 1' 15; then
+	fail $PID "FAIL: expected a DTLS session, got none in the server log"
+fi
+
+if ! ${CMDNS1} ping -c 3 ${VPNADDR}; then
+	fail $PID "FAIL: expected pings over DTLS to succeed, they failed"
+fi
+
+WID=$(worker_id)
+if test -z "${WID}" || test "${WID}" = "null"; then
+	fail $PID "FAIL: expected a worker ID from occtl, got '${WID}'"
+fi
+echo " * Worker ID: ${WID}"
+
+echo " * Making the server's UDP sends fail..."
+${CMDNS2} nft add table inet ${NFT_TABLE} &&
+	${CMDNS2} nft add chain inet ${NFT_TABLE} out \
+		"{ type filter hook output priority 0 ; }" &&
+	${CMDNS2} nft add rule inet ${NFT_TABLE} out udp sport ${PORT} drop
+if test $? != 0; then
+	fail $PID "FAIL: could not install the nft rule"
+fi
+
+# The reply to the first ping is sent over DTLS and fails; the worker
+# must send it over CSTP instead.
+${CMDNS1} ping -c 3 -W 5 ${VPNADDR}
+PING_RET=$?
+
+sleep 2
+NEW_WID=$(worker_id)
+if test "${NEW_WID}" != "${WID}"; then
+	fail $PID "FAIL: expected worker ID ${WID} after the DTLS send failure, got '${NEW_WID}'"
+fi
+if test ${PING_RET} != 0; then
+	fail $PID "FAIL: expected pings over CSTP to succeed after the DTLS send failure, they failed"
+fi
+
+# The client still sends DTLS records, which main forwards to the worker
+# on a new socket; with no DTLS session the worker must close it.
+if ! grep -q "received UDP fd message but its session has invalid data" "${OUTFILE}"; then
+	fail $PID "FAIL: expected the worker to discard a UDP socket forwarded after the DTLS failure, found no such message in the server log"
+fi
+
+UDP_SOCKETS=$(${CMDNS2} ss -uanp | grep -c "pid=${WID},")
+if test "${UDP_SOCKETS}" != 0; then
+	${CMDNS2} ss -uanp
+	fail $PID "FAIL: expected the worker to hold 0 UDP sockets after the DTLS failure, got ${UDP_SOCKETS}"
+fi
+
+echo " * Removing the nft rule, waiting for a new DTLS session..."
+${CMDNS2} nft delete table inet ${NFT_TABLE}
+
+if ! wait_for 'test "$(dtls_handshakes)" -ge 2' 60; then
+	fail $PID "FAIL: expected a new DTLS session, got $(dtls_handshakes) DTLS handshake(s) in total"
+fi
+
+if ! ${CMDNS1} ping -c 3 ${VPNADDR}; then
+	fail $PID "FAIL: expected pings to succeed over the new DTLS session, they failed"
+fi
+
+NEW_WID=$(worker_id)
+if test "${NEW_WID}" != "${WID}"; then
+	fail $PID "FAIL: expected worker ID ${WID} after the new DTLS session, got '${NEW_WID}'"
+fi
+
+UDP_SOCKETS=$(${CMDNS2} ss -uanp | grep -c "pid=${WID},")
+if test "${UDP_SOCKETS}" != 1; then
+	${CMDNS2} ss -uanp
+	fail $PID "FAIL: expected the worker to hold 1 UDP socket, got ${UDP_SOCKETS}"
+fi
+
+echo " * The session survived the DTLS failure and recovered DTLS."
+exit 0

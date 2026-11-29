@@ -1,4 +1,5 @@
 * Version 1.6.1 (unreleased)
+- DTLS errors end only the DTLS session, not the VPN session (#774)
 - A route of 0.0.0.0/0, as well as 0.0.0.0/0.0.0.0, requests the default
   route again, like 'default'. Since 1.6.0 it was sent as an IPv4 route,
   which left IPv6 traffic out of the tunnel.
