@@ -147,6 +147,8 @@ static void set_socket_timeout(worker_st *ws, int fd);
 static void link_mtu_set(worker_st *ws, struct dtls_st *dtls, unsigned int mtu);
 static int dtls_fail(worker_st *ws, struct dtls_st *dtls, const char *op,
 		     int err);
+static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
+			 struct timespec *tnow);
 
 static int test_for_tcp_health_probe(struct worker_st *ws);
 
@@ -1593,6 +1595,13 @@ static int periodic_check(worker_st *ws, struct timespec *tnow,
 		}
 	}
 
+	/* GnuTLS reports a handshake timeout only from a handshake step,
+	 * and a silent client triggers none (REQ-WORKER-NET-011) */
+	if (DTLS_ACTIVE(ws)->udp_state == UP_HANDSHAKE)
+		dtls_mainloop(ws, DTLS_ACTIVE(ws), tnow);
+	if (DTLS_INACTIVE(ws)->udp_state == UP_HANDSHAKE)
+		dtls_mainloop(ws, DTLS_INACTIVE(ws), tnow);
+
 cleanup:
 	ws->last_periodic_check = now;
 
@@ -1737,17 +1746,12 @@ static int dtls_mainloop(worker_st *ws, struct dtls_st *dtls,
 			oclog(ws, LOG_DEBUG,
 			      "client requested rehandshake on DTLS channel");
 
-			do {
-				ret = gnutls_handshake(dtls->dtls_session);
-			} while (ret == GNUTLS_E_AGAIN ||
-				 ret == GNUTLS_E_INTERRUPTED);
-
-			GNUTLS_ALERT_PRINT(ws, dtls->dtls_session, ret);
-			DTLS_FATAL_ERR_CMD(
-				ret, exit_worker_reason(ws, REASON_ERROR));
-			oclog(ws, LOG_DEBUG, "DTLS rehandshake completed");
-
+			/* the ClientHello is already buffered by GnuTLS, so
+			 * the first step cannot wait for a socket event
+			 * (REQ-WORKER-NET-010) */
 			dtls->last_dtls_rehandshake = tnow->tv_sec;
+			dtls->udp_state = UP_HANDSHAKE;
+			goto hsk_restart;
 		} else if (ret >= 1) {
 			received = 1;
 			/* where we receive any DTLS UDP packet we reset the state
@@ -1794,6 +1798,21 @@ hsk_restart:
 			/* adjust mtu */
 			mtu_not_ok(ws, dtls);
 			goto hsk_restart;
+		} else if (ret == GNUTLS_E_GOT_APPLICATION_DATA) {
+			/* in a rehandshake, a data record of the current
+			 * epoch; drop it as a lost datagram */
+			ret = dtls_recv_packet(dtls, &data, &packet);
+			packet_deinit(packet);
+			packet = NULL;
+			if (ret > 0)
+				goto hsk_restart;
+			dtls_fail(ws, dtls, "receive", ret);
+			break;
+		} else if (ret == 0 && dtls == DTLS_ACTIVE(ws)) {
+			/* a rehandshake; new sessions start in the inactive
+			 * slot (UP_SETUP) */
+			dtls->udp_state = UP_ACTIVE;
+			oclog(ws, LOG_DEBUG, "DTLS rehandshake completed");
 		} else if (ret == 0) {
 			unsigned int data_mtu;
 

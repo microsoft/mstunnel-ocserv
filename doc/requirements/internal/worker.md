@@ -653,9 +653,29 @@ default route since the option was added. An explicit
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/worker-vpn.c:dtls_fail(), dtls_mainloop(), tun_mainloop(), periodic_check(), parse_data(), dtls_watcher_cb()
-**Acceptance:** CI (TUN) — `tests/test-dtls-error-fallback`: (a) with an established DTLS session, make the server's UDP sends fail (`nft` drop on output, `sendto()` returns `EPERM`); the worker's ID in `occtl show user` is unchanged and pings through the tunnel succeed; (b) after the drop rule is removed, the client establishes a new DTLS session in the same worker. local — confirm by code inspection that the too-early rehandshake and the DTLS setup failure paths in `dtls_mainloop()`, and a failed send of a DTLS DPD response in `parse_data()`, end only the DTLS session.
+**Acceptance:** CI (TUN) — `tests/test-dtls-error-fallback`: (a) with an established DTLS session, make the server's UDP sends fail (`nft` drop on output, `sendto()` returns `EPERM`); the worker's ID in `occtl show user` is unchanged and pings through the tunnel succeed; (b) after the drop rule is removed, the client establishes a new DTLS session in the same worker. `tests/test-dtls-rehandshake` covers the rehandshake (REQ-WORKER-NET-010). local — confirm by code inspection that the too-early rehandshake and the DTLS setup failure paths in `dtls_mainloop()`, and a failed send of a DTLS DPD response in `parse_data()`, end only the DTLS session.
 **Note:** before this requirement these errors terminated the worker, and with it the CSTP connection (#774).
-**Links:** REQ-WORKER-NET-007
+**Links:** REQ-WORKER-NET-007, REQ-WORKER-NET-010
+
+### REQ-WORKER-NET-010: A DTLS rehandshake runs as event-loop steps and does not hold up CSTP or TUN traffic
+
+**Requirement:** When a client requests a DTLS rehandshake, the worker MUST run it in the `UP_HANDSHAKE` state of that DTLS session, one non-blocking `gnutls_handshake()` step per event, with the same error handling as the handshake of a new DTLS session; it MUST NOT loop until the handshake finishes. While the rehandshake runs, packets for that session MUST be sent over CSTP, and CSTP and TUN traffic MUST continue to be processed. A completed rehandshake MUST return the session to `UP_ACTIVE` without making it the other DTLS slot; a failed one ends the DTLS session (REQ-WORKER-NET-009).
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:dtls_mainloop()
+**Acceptance:** CI (TUN) — `tests/test-dtls-rehandshake` with `rekey-method = ssl`: (a) a client-initiated DTLS rehandshake completes ("DTLS rehandshake completed") and pings through the tunnel succeed; (b) once the server has received the first record of a later rehandshake, all further UDP between client and server is dropped (`nft` in the client namespace); pings through the tunnel succeed during the following 30 seconds and the worker's ID in `occtl show user` is unchanged.
+**Note:** before this requirement the rehandshake looped on `GNUTLS_E_AGAIN` over the non-blocking socket until it finished or timed out after 60 seconds, and the worker processed no other traffic meanwhile (#774).
+**Links:** REQ-WORKER-NET-006, REQ-WORKER-NET-009, REQ-WORKER-NET-011
+
+### REQ-WORKER-NET-011: A DTLS handshake that does not complete in time ends that DTLS session
+
+**Requirement:** A DTLS handshake, of a new session or a rehandshake (REQ-WORKER-NET-010), that has not completed within the total timeout set by `gnutls_dtls_set_timeouts()` in `setup_dtls_connection()` (60 seconds) MUST end that DTLS session (REQ-WORKER-NET-009), also when the client sends nothing further. `periodic_check()` MUST therefore run a handshake step for every DTLS session in `UP_HANDSHAKE`, so that GnuTLS reports the timeout at most `PERIODIC_CHECK_TIME` seconds after it expires.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:periodic_check(), dtls_mainloop()
+**Acceptance:** CI (TUN) — `tests/test-dtls-rehandshake`, continuing REQ-WORKER-NET-010 (b): (c) within 110 seconds of the rehandshake (the 60 second timeout, `PERIODIC_CHECK_TIME` and the 10 second period of the timer that calls `periodic_check()`) the server logs "error in DTLS handshake" with the GnuTLS timeout error, and the worker's ID is unchanged; (d) after the drop is removed, the client establishes a new DTLS session in that worker.
+**Note:** before this requirement a handshake step ran only when a datagram arrived, so a handshake with a silent client stayed in `UP_HANDSHAKE` until the client set up a new DTLS session.
+**Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010
 
 ## Completeness notes
 
