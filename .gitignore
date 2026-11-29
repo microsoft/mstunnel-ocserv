@@ -70,3 +70,4 @@ tests/cstp-recv
 tests/html-escape
 tests/proxyproto-v1
 tests/url-escape
+vng-logs/

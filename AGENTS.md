@@ -103,8 +103,9 @@ invalidate requirements or use-cases other than the one you set out to change:
 - A requirement that's wrong for reasons unrelated to your change belongs in its own
   dedicated merge request — with rationale and evidence it doesn't break other
   use-cases — not bundled into this one.
-- Run the full local test suite (`ninja -C build test`), not just the test for the
-  area you changed — requirements frequently span files (e.g. config scope/
+- Run the full local test suite (in a VM as described under "Running the Test Suite in
+  a VM" below; avoid `nijna -C build test` as it needs root permissions), not just the test
+  for the area you changed — requirements frequently span files (e.g. config scope/
   inheritance, IPC message contracts) and a regression often shows up as a failure
   in a test you didn't expect to touch.
 - If your change affects config scope, inheritance, or vhost behavior, also run
@@ -217,6 +218,45 @@ OCSERV_TEST_REQUIRE_MPTCP=1  # Fail test-listen-mptcp, not skip it, without MPTC
 
 New functionality requires both **positive** and **negative** test cases.
 Register new tests in `tests/meson.build`.
+
+### Running the Test Suite in a VM
+
+Most tests need root, network namespaces and `/dev/net/tun`. Without root on
+the host, they skip or fail. `contrib/run-test-suite-vng.sh` runs `meson setup`,
+`ninja` and `meson test` in a virtme-ng (vng) guest instead, where they run as
+root without touching the host (requirements: `doc/requirements/contrib/run-test-suite.md`).
+
+As an agent, run it in rootfs mode with `--no-install`:
+
+```bash
+# Full suite
+contrib/run-test-suite-vng.sh --no-install
+
+# Specific tests (comma-separated, or repeat --tests)
+contrib/run-test-suite-vng.sh --no-install --tests test-pass,kerberos
+
+# Server output in the logs
+VERBOSE=1 contrib/run-test-suite-vng.sh --no-install --tests kerberos
+```
+
+- The guest boots the Fedora rootfs in `~/tmp/vng-roots/default/` and the kernel
+  installed in it. It sees no host files except that rootfs, the source tree
+  (read-only) and the log directory, and needs only QEMU and `/dev/kvm`.
+- Always pass `--no-install`. Building or completing the rootfs runs `sudo dnf`,
+  which an agent cannot do. If the script reports that the rootfs is missing
+  or lacks packages, stop and ask the user to run
+  `contrib/run-test-suite-vng.sh --build-root`. Do not try to work around it.
+- Do not use `--host-root`. It shares the host's root filesystem and is meant
+  for the user's own shell.
+- Results are in `vng-logs/meson-logs/testlog.txt`; the krb5 daemon logs from
+  `tests/kerberos` are copied next to it. The script's exit status is the test
+  suite's.
+- `VERBOSE`, `COVERAGE`, `ISOLATE_WORKERS`, `DISABLE_ASAN_BROKEN_TESTS` and
+  `OCSERV_TEST_REQUIRE_MPTCP` are forwarded to the tests. Other variables are not.
+- A full run takes several minutes; run it in the background and wait for it to
+  finish rather than polling.
+- After changing `contrib/run-test-suite-vng.sh` itself, run
+  `contrib/test-run-test-suite-vng.sh` (no VM, no root).
 
 ---
 
@@ -443,7 +483,9 @@ Before working on a subsystem, read the relevant doc:
 - [ ] `clang-format --dry-run -Werror` passes on every modified file under `src/` and `tests/`
 - [ ] `ninja -C build` succeeds
 - [ ] Relevant test passes: `meson test -C build <test-name>`
-- [ ] Full suite passes: `ninja -C build test` (no regressions in unrelated tests)
+- [ ] Full suite passes: `ninja -C build test`, or
+      `contrib/run-test-suite-vng.sh --no-install` when you lack root
+      (no regressions in unrelated tests)
 - [ ] Existing `doc/requirements/` entries touching the changed files/functions
       still hold (none silently contradicted)
 - [ ] Every commit has `Signed-off-by:`

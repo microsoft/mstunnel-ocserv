@@ -90,6 +90,48 @@ $ meson test -C build
 `meson setup build` configures the build into a `build/` subdirectory.
 `ninja -C build` compiles. `meson test -C build` runs the test suite.
 
+## Running the test suite in a virtual machine
+
+Most tests need root, network namespaces and `/dev/net/tun`; without them they
+are skipped or fail. `contrib/run-test-suite-vng.sh` builds ocserv and runs the
+whole test suite as root inside a [virtme-ng](https://github.com/arighi/virtme-ng)
+(vng) virtual machine under QEMU, without changing the host. It needs Fedora,
+`virtme-ng`, QEMU and access to `/dev/kvm`, and installs the other build and
+test dependencies with `sudo dnf`.
+
+The quick way, from your own shell, shares the host's root filesystem
+(read-only) with the VM and boots the host kernel:
+```
+$ contrib/run-test-suite-vng.sh --host-root
+```
+Missing build and test dependencies are installed on the host.
+
+To isolate the run from the host, give the VM its own Fedora root
+filesystem. Create it once, and refresh it from time to time with the same
+command:
+```
+$ contrib/run-test-suite-vng.sh --build-root
+```
+This installs the dependencies and a kernel into `~/tmp/vng-roots/default/`
+with `sudo dnf --installroot`, then makes you the owner of every file in it.
+Run it as your normal user; the script calls `sudo` itself. Then:
+```
+$ contrib/run-test-suite-vng.sh
+```
+The VM boots that rootfs and its own kernel, and sees no host files except
+the rootfs, the source tree (read-only) and the log directory, so the test
+suite can also be run by a user or tool without access to the rest of the
+host. Without `--build-root`, a run creates the rootfs or adds missing
+packages first; `--no-install` makes it fail instead of running `sudo`. Set
+`VNG_ROOT=<name>` to use `~/tmp/vng-roots/<name>/` instead of `default`.
+
+Run specific tests with `--tests`, and see all options with `--help`:
+```
+$ contrib/run-test-suite-vng.sh --tests test-pass,kerberos
+$ VERBOSE=1 contrib/run-test-suite-vng.sh --tests kerberos
+```
+The results are written to `vng-logs/meson-logs/testlog.txt`.
+
 ## Listing and changing build options
 
 To see all available build options and their current values:

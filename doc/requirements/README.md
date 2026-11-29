@@ -24,6 +24,7 @@ in `contrib/ai/protocols/`:
 | Directory | Protocol | Produces |
 |-----------|----------|----------|
 | `internal/` | `requirements-from-implementation.md` | Requirements derived from current ocserv source: what each process (main, sec-mod, worker) and the IPC layer between them actually guarantee. |
+| `contrib/` | `requirements-elicitation.md` | Requirements for developer tooling under `contrib/` (not installed, not part of ocserv's runtime behavior), elicited from the maintainers' description of the tool. |
 | `protocol/sources/` | `requirements-elicitation.md` | Per-source requirement extractions (OpenConnect protocol draft, observed AnyConnect behavior). Working artifacts, not the final spec. |
 | `protocol/unified.md` | `requirements-reconciliation.md` | A single reconciled wire-protocol spec, merging `protocol/sources/*` with the `OCSERV` implementation and relevant TLS/DTLS RFCs, classifying agreement (UNIVERSAL/MAJORITY/DIVERGENT/EXTENSION). |
 
@@ -44,6 +45,7 @@ the file.
 | `internal/main.md` | `REQ-MAIN-` | main | `src/main.c`, `src/main-*.c` |
 | `internal/worker.md` | `REQ-WORKER-` | worker | `src/worker.c`, `src/worker-*.c` |
 | `internal/occtl.md` | `REQ-OCCTL-` | occtl, main (ctl socket) | `src/occtl/*`, `src/main-ctl-unix.c`, `src/ctl.proto`, `doc/occtl.8.md` |
+| `contrib/run-test-suite.md` | `REQ-VNG-` | n/a (developer tooling) | `contrib/run-test-suite-vng.sh`, `tests/meson.build`, `tests/kerberos` |
 | `protocol/sources/openconnect.md` | `OC-PROTO-` | n/a (external spec) | `~/projects/openconnect/protocol/draft-openconnect.xml` |
 | `protocol/sources/anyconnect.md` | `AC-CLIENT-` | n/a (observed client behavior) | `doc/README-cisco-svc.md`, worker CSTP/HTTSP handling |
 | `protocol/unified.md` | `REQ-PROTO-` | worker (mostly) | reconciles `OC-PROTO-*`, `AC-CLIENT-*`, RFC-TLS/RFC-DTLS, `OCSERV` (= `internal/worker.md` + code) |
@@ -75,6 +77,10 @@ REQ-<PREFIX><CATEGORY>-<NNN>
   contract, which has no daemon-process equivalent), `COMPAT`
   (building occtl on different platforms and libraries), and `TEST` (how
   occtl tests stand in for main).
+- `<CATEGORY>` for `contrib/run-test-suite.md` uses `CLI` (invocation,
+  options and exit status), `CFG` (rootfs selection), `SEC` (what the
+  guest and the root-run package tools may touch), `ENV` (dependencies and
+  the guest environment the tests need) and `LOG` (where results go).
 - `<CATEGORY>` for `protocol/unified.md` uses the tags from
   `requirements-reconciliation.md`: `CONN`, `AUTH`, `SESSION`, `DATA`,
   `CTRL`, `CFG`, `COMPAT`, `SEC`, `EXT`.
@@ -182,6 +188,9 @@ Ambiguity Detection phase of `requirements-elicitation.md` or by
 | conforming client | A client that sends only what the OpenConnect/AnyConnect protocol defines, and acts only on what the server offers — e.g. it submits only a group the login form lists, and completes or cleanly abandons each login it starts. openconnect is the tests' conforming client (REQ-GEN-TEST-014). |
 | cookie | The SID-bound authentication ticket issued by sec-mod on successful auth, forwarded via `AUTH_COOKIE_REQ`/`AUTH_COOKIE_REP`, valid for `cookie-timeout`, and used to resume a session across reconnects. `doc/design.md` also calls this a "ticket." Not a generic HTTP `Set-Cookie` value, even though it travels over HTTPS. |
 | SID vs. safe_id | The **SID** is the internal session identifier assigned by sec-mod on `SEC_AUTH_INIT` and used directly in IPC (`src/ipc.proto`, `src/ctl.proto`) and as cookie material; treat it as sensitive. **safe_id** is `base64(SHA1(SID))` (`calc_safe_id()`, `src/common/common.c`), a one-way, non-reversible derivation used wherever a session must be referenced externally without exposing the SID: `occtl` session listing/termination, logs, and RADIUS accounting (`PW_ACCT_SESSION_ID`, `src/acct/radius.c`). A requirement or acceptance criterion MUST say which one it means — they are not interchangeable, and safe_id cannot be reversed to recover the SID. |
+| guest | The virtme-ng (vng) virtual machine in which `contrib/run-test-suite-vng.sh` runs the test suite; distinct from the host that invokes it. |
+| host-root mode / rootfs mode | The two ways `contrib/run-test-suite-vng.sh` provides the guest's root filesystem: **host-root mode** shares the host's root read-only and boots the host kernel; **rootfs mode** boots a separate Fedora tree under `~/tmp/vng-roots/<name>/` (the **rootfs**, selected by its **rootfs name**) and the kernel installed in it. |
+| complete rootfs | A rootfs in which `rpm --root <rootfs> -q` reports every package of `contrib/run-test-suite-vng.sh`'s `BUILD_PKGS`, `TEST_PKGS` and `ROOTFS_PKGS` as installed. |
 | accounting | Post-authentication usage/session data reporting (RADIUS accounting, `src/acct/`) forwarded by sec-mod. Distinct from PAM **account management** (`pam_acct_mgmt`), which is an authorization check performed during login, not usage reporting — `doc/design.md`'s "Gatekeeper for accounting information keeping and reporting" refers to the former. |
 
 ## Dependencies
