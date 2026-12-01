@@ -1901,15 +1901,6 @@ static int tls_mainloop(struct worker_st *ws, struct timespec *tnow)
 				oclog(ws, LOG_ERR, "error parsing CSTP data");
 				goto cleanup;
 			}
-
-			if ((ret == AC_PKT_DATA || ret == AC_PKT_COMPRESSED) &&
-			    DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
-				/* client switched to TLS for some reason */
-				if (tnow->tv_sec - ws->udp_recv_time >
-				    UDP_SWITCH_TIME)
-					DTLS_ACTIVE(ws)->udp_state =
-						UP_INACTIVE;
-			}
 		}
 
 	} else if (ret == GNUTLS_E_REHANDSHAKE) {
@@ -3089,7 +3080,8 @@ static int parse_cstp_data(struct worker_st *ws, uint8_t *buf, size_t buf_size,
 		return -1;
 	}
 
-	if (buf[6] == AC_PKT_DATA && DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
+	if ((buf[6] == AC_PKT_DATA || buf[6] == AC_PKT_COMPRESSED) &&
+	    DTLS_ACTIVE(ws)->udp_state == UP_ACTIVE) {
 		/* if we received a data packet in the CSTP channel we assume that
 		 * our peer wants to switch to it as the communication channel */
 		DTLS_ACTIVE(ws)->udp_state = UP_INACTIVE;

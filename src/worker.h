@@ -485,9 +485,4 @@ void cookie_authenticate_or_exit(worker_st *ws);
 
 int add_owasp_headers(worker_st *ws);
 
-/* after that time (secs) of inactivity in the UDP part, connection switches to
- * TCP (if activity occurs there).
- */
-#define UDP_SWITCH_TIME 15
-
 #endif

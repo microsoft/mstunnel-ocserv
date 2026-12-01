@@ -16,6 +16,10 @@
   the routes listed with it, and iOS clients receive the IPv6 route they
   need, as they did for the top-level full tunnel.
 - Fixed occasional 80-90% ocserv-worker CPU usage (#767)
+- A keepalive or DPD frame received over TLS no longer makes the worker
+  stop sending over DTLS when no UDP packet arrived for 15 seconds; it did
+  so regardless of switch-to-tcp-timeout (#769). Compressed data over TLS
+  now moves the session to TLS at once, as uncompressed data already did.
 - The worker reads up to 8 records per wakeup from the TLS connection and
   from DTLS, as it already did for packets from the TUN device. Under load,
   this lowers latency and raises upload throughput over TLS, and over DTLS
