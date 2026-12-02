@@ -1681,6 +1681,30 @@ static void dtls_stop(struct dtls_st *dtls)
 	}
 }
 
+/* Main forwards a new socket for an established session when the client's
+ * address changes; its watcher moves to that socket before the old one is
+ * closed, and stays paused if tun_enqueue_write() paused it
+ * (REQ-WORKER-NET-007).
+ */
+void dtls_set_socket(struct dtls_st *dtls, int fd, UdpFdMsg *msg)
+{
+	int watching = ev_is_active(&dtls->io);
+
+	if (watching)
+		ev_io_stop(worker_loop, &dtls->io);
+	if (dtls->dtls_tptr.fd != -1)
+		close(dtls->dtls_tptr.fd);
+	if (dtls->dtls_tptr.msg != NULL)
+		udp_fd_msg__free_unpacked(dtls->dtls_tptr.msg, NULL);
+
+	dtls->dtls_tptr.msg = msg;
+	dtls->dtls_tptr.fd = fd;
+
+	ev_io_set(&dtls->io, fd, EV_READ);
+	if (watching)
+		ev_io_start(worker_loop, &dtls->io);
+}
+
 /* DTLS only supplements CSTP: a fatal error ends the DTLS session, its
  * traffic goes over CSTP, and the client may set up a new DTLS session
  * (REQ-WORKER-NET-009). Returns 1 if the session was ended, 0 otherwise.

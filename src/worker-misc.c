@@ -161,13 +161,7 @@ int handle_commands_from_main(struct worker_st *ws)
 			      ws->dtls_active_session ^ 1);
 		}
 
-		if (dtls->dtls_tptr.fd != -1)
-			close(dtls->dtls_tptr.fd);
-		if (dtls->dtls_tptr.msg != NULL)
-			udp_fd_msg__free_unpacked(dtls->dtls_tptr.msg, NULL);
-
-		dtls->dtls_tptr.msg = tmsg;
-		dtls->dtls_tptr.fd = fd;
+		dtls_set_socket(dtls, fd, tmsg);
 
 		if (WSRCONFIG(ws)->try_mtu == 0)
 			set_mtu_disc(fd, ws->proto, 0);

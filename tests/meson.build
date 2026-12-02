@@ -378,7 +378,8 @@ if get_option('root-tests')
     'terminate-user-multi-secmod', 'test-occtl-fd-inherit',
     'test-rekey-tls13', 'test-rekey-tls12', 'test-listen-mptcp',
     'test-listen-mptcp-fallback', 'test-listen-families',
-    'test-dtls-error-fallback', 'test-dtls-rehandshake',
+    'test-dtls-error-fallback', 'test-dtls-port-change',
+    'test-dtls-rehandshake',
   ]
 
   foreach s : root_scripts
