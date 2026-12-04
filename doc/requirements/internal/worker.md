@@ -677,6 +677,33 @@ default route since the option was added. An explicit
 **Note:** before this requirement a handshake step ran only when a datagram arrived, so a handshake with a silent client stayed in `UP_HANDSHAKE` until the client set up a new DTLS session.
 **Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010
 
+### REQ-WORKER-NET-012: CSTP data selects CSTP for outbound VPN traffic
+
+**Requirement:** When processing a CSTP record whose header and length have
+passed validation, if the active DTLS channel is `UP_ACTIVE` and the record
+type is `AC_PKT_DATA` or `AC_PKT_COMPRESSED`, the worker MUST immediately
+mark that DTLS channel `UP_INACTIVE`, independently of the UDP idle age and
+`switch-to-tcp-timeout`. Outbound VPN data MUST use CSTP while DTLS remains
+inactive. CSTP keepalives, DPD requests or responses, and unknown packet
+types MUST NOT by themselves make this channel selection.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/worker-vpn.c:parse_cstp_data(), parse_data(), tls_mainloop(),
+tun_mainloop()
+**Acceptance:** local — with active DTLS and no intervening DTLS record,
+send a correctly framed CSTP data packet, then a negotiated compressed-data
+packet in a separate run; confirm the next outbound VPN data uses CSTP
+without waiting for a UDP idle interval. Check with recent UDP activity
+and a nonzero `switch-to-tcp-timeout`, and with
+`switch-to-tcp-timeout = 0`. Negative: with the outgoing idle switch
+disabled, send CSTP keepalive, DPD request, DPD response and an unknown type
+separately, then confirm outbound VPN data still uses DTLS. No automated
+test currently distinguishes these channel-selection cases.
+**Note:** The independent UDP-idle policy in `tun_mainloop()` remains
+unchanged; a later DTLS record may reactivate DTLS. Framing validation does
+not imply successful decompression or IP-payload validation.
+**Links:** REQ-WORKER-NET-009, REQ-WORKER-NET-010, REQ-WORKER-NET-011
+
 ## Completeness notes
 
 - **`worker-vpn.c` main loops** (`tls_mainloop`, `dtls_mainloop`,
