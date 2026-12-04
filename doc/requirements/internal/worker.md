@@ -115,10 +115,15 @@ MUST install a seccomp filter whose default action is
 explicit allowlist. The allowlist MUST be installed (`seccomp_load`)
 before the worker processes any client-supplied data. `ioctl` is
 allowed ONLY for `SIOCGIFMTU` (`SCMP_A1(SCMP_CMP_EQ, SIOCGIFMTU)`) — no
-other `ioctl` request codes are permitted.
+other `ioctl` request codes are permitted. On 32-bit systems that
+have it, the allowlist MUST include `_llseek` next to `lseek`: 32-bit
+glibc seeks with it, and glibc 2.36's `dprintf()`, which `syslog()` uses
+for the stderr copy of a message (`LOG_PERROR`), writes nothing when that
+seek fails, so the worker's log lines would be lost. `_llseek` permits
+nothing that `lseek` does not, and 64-bit systems do not use it.
 **Strength:** MUST
 **Status:** DERIVED
-**Source:** src/worker-privs.c:71-237
+**Source:** src/worker-privs.c:disable_system_calls()
 **Acceptance:** [SEC] negative, local — with seccomp enabled
 (`ISOLATE_WORKERS=true`, not ASAN/coverage build), attempt to trigger a
 disallowed syscall from the worker (e.g. `socketpair`, `execve`, `ptrace`,
@@ -127,7 +132,9 @@ terminates (under `SCMP_ACT_ERRNO`: the call fails with `ENOSYS` and
 whatever error handling follows; under `SCMP_ACT_TRAP`: the process exits
 via `SIGSYS`/`sigsys_action`). A worker that gained code execution via a
 parsing bug MUST NOT be able to `execve()` a shell or `ptrace()` another
-process.
+process. Positive, CI (i386/Debian job, isolated workers) — tests that read
+the worker's log lines from the server output, such as
+`tests/test-dtls-error-fallback`, find them.
 **Links:** REQ-WORKER-INIT-004
 
 ### REQ-WORKER-INIT-006 — seccomp filter is conditionally relaxed only for socket_wrapper test environments

@@ -213,6 +213,14 @@ int disable_system_calls(struct worker_st *ws)
 	ADD_SYSCALL(newfstatat, 0);
 #endif
 	ADD_SYSCALL(lseek, 0);
+#if (defined(SYS__llseek) || defined(__NR__llseek)) && \
+	(SIZEOF_UNSIGNED_LONG == 4)
+	/* On 32-bit systems, glibc seeks with _llseek, as the offset of
+	 * lseek is a 32-bit long. glibc 2.36's dprintf() writes nothing when
+	 * that seek fails, so syslog() lost the stderr copy of every log line
+	 * (LOG_PERROR). It permits no operation that lseek does not. */
+	ADD_SYSCALL(_llseek, 0);
+#endif /* _llseek on 32-bit systems */
 
 	ADD_SYSCALL(getsockopt, 0);
 	ADD_SYSCALL(setsockopt, 0);
