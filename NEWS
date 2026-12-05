@@ -1,77 +1,44 @@
-* Version 1.6.1 (unreleased)
+* Version 1.6.1 (released 2026-12-05)
 - DTLS errors end only the DTLS session, not the VPN session (#774)
-- A route of 0.0.0.0/0, as well as 0.0.0.0/0.0.0.0, requests the default
-  route again, like 'default'. Since 1.6.0 it was sent as an IPv4 route,
-  which left IPv6 traffic out of the tunnel.
-- X-CSTP-Tunnel-All-DNS is true for every full tunnel, as the
-  documentation of tunnel-all-dns stated. A full tunnel set in the
-  top-level configuration or a virtual host sent the tunnel-all-dns value
-  (by default false) before; tunnel-all-dns now only applies to split
-  tunnels.
-- A route = default set in a user's or group's configuration file, or by
-  RADIUS, no longer prevents logins with restrict-user-to-routes: the
-  firewall script was given 'default' as a route and failed (#791). Such
-  a session has no routes, as a full tunnel set in the top-level
-  configuration: occtl and the connect script no longer show 'default' or
-  the routes listed with it, and iOS clients receive the IPv6 route they
-  need, as they did for the top-level full tunnel.
 - Fixed occasional 80-90% ocserv-worker CPU usage (#767)
 - A keepalive or DPD frame received over TLS no longer makes the worker
   stop sending over DTLS when no UDP packet arrived for 15 seconds; it did
-  so regardless of switch-to-tcp-timeout (#769). Compressed data over TLS
-  now moves the session to TLS at once, as uncompressed data already did.
-- The worker reads up to 8 records per wakeup from the TLS connection and
-  from DTLS, as it already did for packets from the TUN device. Under load,
-  this lowers latency and raises upload throughput over TLS, and over DTLS
-  keeps the worker from dropping the client's packets.
+  so regardless of switch-to-tcp-timeout (#769)
 - Added the listen-mptcp option: the TCP listening sockets accept Multipath
   TCP (MPTCP) connections, falling back to TCP with a warning when the
   kernel does not provide MPTCP.
 - Fixed heap overflow in configuration parsing when a virtual host adds
   to a multi-line option it inherits (e.g., route or dns), or with 96 or
   more select-group entries (#770, #773)
-- An option set in a virtual host now replaces the value from the top-level
-  configuration, also for options that can be given multiple times (route,
-  no-route, dns, nbns, split-dns, custom-header, included-http-headers) and
-  for restrict-user-to-ports, as it already did for select-group. These were
-  appended to the top-level values before, which corrupted memory (#770).
-- A virtual host that sets 'auth' no longer inherits 'acct' from the
-  top-level configuration, as it already did not inherit 'enable-auth'.
-  Such a virtual host performs no accounting unless its section sets 'acct'.
-  A virtual host that does not set 'auth' inherits 'auth', 'enable-auth'
-  and 'acct'. 'kkdcp' is inherited from the top-level configuration if not
-  set.
 - Prevent GnuTLS from handing its TLS connection to the kTLS until
   known bugs are fixed (#766)
 - Virtual hosts inherit the select-group labels of the default virtual host.
-  A virtual host's select-group entries replace the inherited ones, which
-  is now specified rather than a side effect, and an entry with an empty
-  label is shown by its group name (#773)
-- With append-routes, a user without routes of its own receives each route
-  of the server once; it was sent twice.
-- With expose-iroutes, a user with no routes (full tunnel) no longer
-  receives the other users' iroutes as its only routes, which made it a
-  split tunnel limited to them.
-- The bundled llhttp was updated to 9.4.3
+  A virtual host's select-group entries replace the inherited ones (#773)
 - The server listens on the addresses it is configured for, whatever address
   families have an address when it starts (#594)
+- A route of 0.0.0.0/0, is equivalent to default, fixing a regression
+  in 1.6.0.
+- A route = default set in a user's or group's configuration file, or by
+  RADIUS, no longer prevents logins with restrict-user-to-routes: the
+  firewall script was given 'default' as a route and failed (#791).
+- An option set in a virtual host now replaces the value from the top-level
+  configuration, also for options that can be given multiple times (route,
+  no-route, dns, nbns, split-dns, custom-header, included-http-headers) (#770).
+- A virtual host that sets 'auth' no longer inherits 'acct' from the
+  top-level configuration, as it already did not inherit 'enable-auth'.
+  Such a virtual host needs to explicitly set 'acct'.
+- With expose-iroutes, a user with no routes (full tunnel) no longer
+  receives the other users' iroutes as its only routes, which made it a
+  split tunnel.
+- The bundled llhttp was updated to 9.4.3
 - occtl: 'terminate user' invalidates the user's cookies in every sec-mod
   instance; 'terminate id' fails if the cookie could not be invalidated.
 - occtl accepts only its documented options, and '--socket-file=FILE';
   any other option prints the usage and exits 1 (it exited 0).
 - occtl: JSON output is always valid, preserves UTF-8 string values, and
   no longer replaces long values with "(invalid)".
-- occtl gives up after 10 seconds on a server that does not reply, rejects
-  over-long user names locally, and no longer crashes on unexpected replies.
 - occtl no longer supports libGeoIP, whose databases are no longer
-  published; the location lookup uses libmaxminddb only, and the meson
-  option 'geoip' is ignored. The meson options 'maxminddb_location_country'
-  and 'maxminddb_location_city' set the database paths; by default they
-  are detected at build time in /usr/share/GeoIP, preferring the DB-IP
-  Lite databases (dbip-country-lite.mmdb, dbip-city-lite.mmdb) over the
-  GeoLite2 ones, and using the DB-IP Lite names when neither is present. The location now includes the city, and falls back to the
-  represented or registered country of addresses that have no country
-  (e.g. anycast or satellite networks).
+  published; the location lookup uses libmaxminddb only.
 
 
 * Version 1.6.0 (released 2026-10-16)
