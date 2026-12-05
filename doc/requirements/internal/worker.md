@@ -685,7 +685,12 @@ type is `AC_PKT_DATA` or `AC_PKT_COMPRESSED`, the worker MUST immediately
 mark that DTLS channel `UP_INACTIVE`, independently of the UDP idle age and
 `switch-to-tcp-timeout`. Outbound VPN data MUST use CSTP while DTLS remains
 inactive. CSTP keepalives, DPD requests or responses, and unknown packet
-types MUST NOT by themselves make this channel selection.
+types MUST NOT by themselves make this channel selection. A client sends
+VPN data over CSTP while DTLS is up only when DTLS stopped working for it
+(e.g. the UDP path is blocked or broken), so that the worker keeps
+serving that client over CSTP instead of sending into a DTLS channel the
+client no longer receives; keepalives and DPD carry no such signal, as
+the client sends them over CSTP also while DTLS works.
 **Strength:** MUST
 **Status:** DERIVED
 **Source:** src/worker-vpn.c:parse_cstp_data(), parse_data(), tls_mainloop(),
