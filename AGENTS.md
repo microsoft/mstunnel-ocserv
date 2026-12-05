@@ -508,15 +508,6 @@ and includes a cross-compilation job (i386/Debian). CI also checks:
 - `Signed-off-by` on all commits
 - `clang-format` on all `src/` and `tests/` files (excluding generated and vendored code)
 
-To run CI jobs locally with podman/docker:
-
-```bash
-./run-ci-local.sh quick    # Fast validation
-./run-ci-local.sh debian   # Single platform
-./run-ci-local.sh core     # Core platforms
-./run-ci-local.sh all      # Full matrix (~1–2 hours)
-```
-
 ---
 
 ## Personas
