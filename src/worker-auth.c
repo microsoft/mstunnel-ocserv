@@ -344,9 +344,9 @@ static bool oidc_wants_browser_login(worker_st *ws)
 		return false;
 
 	if (ws->req.authorization != NULL &&
-	    ws->req.authorization_size >= sizeof(HTTP_AUTH_OIDC_PREFIX) - 1 &&
-	    strncasecmp(ws->req.authorization, HTTP_AUTH_OIDC_PREFIX,
-			sizeof(HTTP_AUTH_OIDC_PREFIX) - 1) == 0)
+	    ws->req.authorization_size >= sizeof(HTTP_AUTH_BEARER_SCHEME) - 1 &&
+	    strncasecmp(ws->req.authorization, HTTP_AUTH_BEARER_SCHEME,
+			sizeof(HTTP_AUTH_BEARER_SCHEME) - 1) == 0)
 		return false;
 
 	return ws->req.body != NULL && ws->req.body_length > 0 &&
@@ -429,7 +429,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		login_url = oidc_get_login_url(ws, external_browser);
 		if (login_url == NULL) {
 			talloc_free(secret_param);
-			return oidc_auth_handler(ws, http_ver);
+			return bearer_auth_handler(ws, http_ver);
 		}
 
 		escaped_url = xml_escape(ws, login_url);
