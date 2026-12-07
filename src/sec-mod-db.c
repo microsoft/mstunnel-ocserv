@@ -18,7 +18,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,18 +32,18 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <system.h>
+#include "common/system.h"
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/un.h>
-#include <common.h>
+#include "common/common.h"
 #include <syslog.h>
-#include <vpn.h>
-#include <base64-helper.h>
-#include <tlslib.h>
-#include <sec-mod.h>
-#include <ccan/hash/hash.h>
-#include <ccan/htable/htable.h>
+#include "vpn.h"
+#include "common/base64-helper.h"
+#include "tlslib.h"
+#include "sec-mod.h"
+#include "ccan/hash/hash.h"
+#include "ccan/htable/htable.h"
 
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
@@ -76,7 +76,16 @@ void sec_mod_client_db_deinit(sec_mod_st *sec)
 
 	t = htable_first(db, &iter);
 	while (t != NULL) {
-		sec_auth_user_deinit(sec, t);
+		/* Prepare final accounting totals without extending the uptime
+		 * snapshot of a retained session with no attached worker. */
+		if (t->session_is_open != 0) {
+			if (t->in_use != 0)
+				t->acct_info.uptime = time(NULL) - t->created;
+			t->saved_stats.bytes_in += t->stats.bytes_in;
+			t->saved_stats.bytes_out += t->stats.bytes_out;
+			memset(&t->stats, 0, sizeof(t->stats));
+		}
+		sec_auth_user_deinit(sec, t, true);
 		t = htable_next(db, &iter);
 	}
 
@@ -122,10 +131,9 @@ client_entry_st *new_client_entry(sec_mod_st *sec, struct vhost_cfg_st *vhost,
 			goto fail;
 		}
 
-		e->sid[0] = sec->sec_mod_instance_id;
-		seclog(sec, LOG_INFO,
-		       "sec-mod instance %" PRIu32 " issue cookie",
-		       sec->sec_mod_instance_id);
+		sec_mod_instance_index_put(e->sid, sec->sec_mod_instance_index);
+		seclog(sec, LOG_INFO, "sec-mod instance %u issue cookie",
+		       sec->sec_mod_instance_index);
 
 		/* check if in use */
 		te = find_client_entry(sec, e->sid);
@@ -175,9 +183,37 @@ client_entry_st *find_client_entry(sec_mod_st *sec, uint8_t sid[SID_SIZE])
 	return htable_get(db, rehash(&t, NULL), client_entry_cmp, &t);
 }
 
+/* Finds a client_entry_st whose acct_info.id (pid correlator) matches
+ * this pid, if any. acct_info.id is 0 unless a worker has stamped it
+ * (at creation, or on a later CMD_SEC_CLI_STATS - see
+ * handle_sec_auth_stats_cmd()) and is cleared by expire_client_entry()
+ * once no worker is attached, so a match here rules out a stale/reused
+ * pid, but does not guarantee the match is the entry's originally
+ * authenticating worker: any worker later presenting the entry's SID
+ * over CMD_SEC_CLI_STATS re-stamps this id to its own pid.
+ */
+client_entry_st *find_client_entry_by_pid(sec_mod_st *sec, unsigned int pid)
+{
+	struct htable *db = sec->client_db;
+	client_entry_st *t;
+	struct htable_iter iter;
+
+	if (pid == 0)
+		return NULL;
+
+	t = htable_first(db, &iter);
+	while (t != NULL) {
+		if (t->acct_info.id == pid)
+			return t;
+		t = htable_next(db, &iter);
+	}
+
+	return NULL;
+}
+
 static void clean_entry(sec_mod_st *sec, client_entry_st *e)
 {
-	sec_auth_user_deinit(sec, e);
+	sec_auth_user_deinit(sec, e, false);
 	talloc_free(e->msg_str);
 	talloc_free(e);
 }
@@ -242,6 +278,11 @@ void expire_client_entry(sec_mod_st *sec, client_entry_st *e)
 			seclog(sec, LOG_INFO,
 			       "temporarily closing session for %s " SESSION_STR,
 			       e->acct_info.username, e->acct_info.safe_id);
+
+			/* No worker is attached to this entry anymore; invalidate
+			 * the pid so a later, unrelated worker that inherits the
+			 * same OS pid never matches this lingering entry. */
+			e->acct_info.id = 0;
 		}
 	}
 }

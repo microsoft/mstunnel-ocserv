@@ -22,6 +22,9 @@ SERV="${SERV:-../src/ocserv}"
 srcdir=${srcdir:-.}
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
+# the per-user network of testipnet in tests/data/user-config
+alloc_vpnnet4 VPNUSERNET
 
 eval "${GETPORT}"
 
@@ -29,8 +32,10 @@ echo "Testing ocserv and user route application... "
 
 rm -f test-iroute.tmp
 
+update_config_dir user-config
 update_config test-iroute.config
-launch_server -d 1 -f -c "${CONFIG}" & PID=$!
+launch_simple_server -d 1 -f -c "${CONFIG}"
+PID=$!
 wait_server $PID
 
 echo -n "Connecting to obtain cookie (with certificate)... "
@@ -54,15 +59,17 @@ if [ ! -f test-iroute.tmp ];then
 	fail $PID "Temporary file cannot be found"
 fi
 
+# route-add-cmd records "%R %{RI} %D" for the iroute of user test;
+# see REQ-MAIN-NET-005
 CONTENTS=`cat test-iroute.tmp`
-if [[ "$CONTENTS" =~ "192.168.1.0/255.255.255.0 192.168.1.0/24 [vpns|tun]$" ]];then
-	cat test-iroute.tmp
-	fail $PID "Temporary file contents are not correct"
+if ! echo "$CONTENTS" | grep -Eqx '203\.0\.113\.0/255\.255\.255\.0 203\.0\.113\.0/24 (vpns|tun)[0-9]+';then
+	fail $PID "FAIL: expected '203.0.113.0/255.255.255.0 203.0.113.0/24 vpns<N>', got '$CONTENTS'"
 fi
 
 echo ok
 
 rm -f test-iroute.tmp ${CONFIG}
+rm -rf ${CONFIG_PER_USER_DIR}
 
 kill $PID
 wait

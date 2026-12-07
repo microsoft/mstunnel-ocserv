@@ -8,7 +8,7 @@ variables:
   ALPINE_BUILD: buildenv-alpine
   DEBIAN_BUILD: buildenv-debian
   DEBIAN_X86_CROSS_BUILD: buildenv-debian-x86
-  FEDORA_BUILD: buildenv-fedora44
+  FEDORA_BUILD: buildenv-fedora45
   UBUNTU22_BUILD: buildenv-ubuntu22
   UBUNTU26_BUILD: buildenv-ubuntu26
   CENTOS8_BUILD: buildenv-centos8
@@ -16,7 +16,7 @@ variables:
   CENTOS10_BUILD: buildenv-centos10
   MINIMAL_OPTIONS: >-
     -Dlocal-protobuf=true -Dlocal-talloc=true -Dlibnl=disabled
-    -Dmaxmind=disabled -Dgeoip=disabled -Dliboath=disabled
+    -Dmaxmind=disabled -Dliboath=disabled
     -Dpam=disabled -Dradius=disabled -Dutmp=disabled
     -Dlibwrap=disabled -Dseccomp=disabled -Dsystemd=disabled
     -Dlz4=disabled -Dgssapi=disabled
@@ -28,6 +28,14 @@ config-scope-check:
   stage: preliminaries
   script:
   - python3 tests/check-config-scope.py
+  except:
+  - tags
+  - schedules
+
+test-addresses-check:
+  stage: preliminaries
+  script:
+  - python3 tests/check-test-addresses.py
   except:
   - tags
   - schedules
@@ -71,7 +79,8 @@ i386/Debian:
   script:
   - git submodule update --init
   # Radius seems to be malfunctioning on i386 build
-  - meson setup build -Doidc-auth=enabled -Dradius=disabled
+  # OpenID Connect needs GnuTLS 3.8.2, newer than this image has
+  - meson setup build -Dradius=disabled
   - ninja -C build -j$JOBS
   - VERBOSE=1 meson test -C build --num-processes $JOBS --no-rebuild --no-suite fw
   tags:
@@ -110,7 +119,8 @@ Ubuntu22.04:
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$UBUNTU22_BUILD
   script:
   - git submodule update --init
-  - meson setup build -Doidc-auth=enabled -Dlatency-stats=enabled
+  # OpenID Connect needs GnuTLS 3.8.2, newer than Ubuntu 22.04 has
+  - meson setup build -Dlatency-stats=enabled
   - ninja -C build -j$JOBS
   - export MALLOC_CHECK_=3
   # gssapi tests are skipped: openssl on Ubuntu22 doesn't support md4
@@ -198,7 +208,7 @@ Coverity:
   - schedules
   - coverity
   script:
-  - wget --quiet https://scan.coverity.com/download/linux64 --post-data "token=$COVERITY_SCAN_TOKEN&project=$COVERITY_SCAN_PROJECT_NAME" -O /tmp/coverity_tool.tgz
+  - curl --silent https://scan.coverity.com/download/linux64 --data "token=$COVERITY_SCAN_TOKEN&project=$COVERITY_SCAN_PROJECT_NAME" -o /tmp/coverity_tool.tgz
   - tar xfz /tmp/coverity_tool.tgz
   - git submodule update --init
   - CFLAGS="-g -O0" meson setup build -Dlatency-stats=enabled
@@ -216,12 +226,16 @@ Coverity:
     paths:
       - cov-int/*.txt
 
-# Test building with musl
+# Test building with musl, and occtl against libedit instead of GNU
+# readline (REQ-OCCTL-COMPAT-001)
 musl/Alpine:
   stage: testing
   image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$ALPINE_BUILD
   script:
-  - meson setup build -Dwith-werror=true
+  - apk del readline-dev
+  - apk add --no-cache libedit-dev
+  - meson setup build -Dwith-werror=true -Dassume-glibc=false
+  - 'grep -q "#undef HAVE_ORIG_READLINE" build/config.h || (echo "FAIL: expected occtl to be built against libedit, got GNU readline"; exit 1)'
   - ninja -C build -j$JOBS
   tags:
   - saas-linux-small-amd64
@@ -232,6 +246,8 @@ musl/Alpine:
     expire_in: 1 week
     untracked: true
     when: on_failure
+    exclude:
+      - "**/*.tmp"
 
 Fedora:
   stage: testing
@@ -254,6 +270,8 @@ Fedora:
     expire_in: 1 day
     untracked: true
     when: always
+    exclude:
+      - "**/*.tmp"
 
 noprocfs/Fedora:
   stage: testing
@@ -273,6 +291,8 @@ noprocfs/Fedora:
     expire_in: 1 week
     untracked: true
     when: on_failure
+    exclude:
+      - "**/*.tmp"
 
 noprocfs/distcheck/Fedora:
   stage: testing
@@ -318,6 +338,8 @@ clang/Fedora:
     expire_in: 1 week
     untracked: true
     when: on_failure
+    exclude:
+      - "**/*.tmp"
 
 # Tests seccomp filters by asking seccomp to fail with a trap
 seccomp/Fedora:
@@ -329,6 +351,34 @@ seccomp/Fedora:
   - meson setup build -Dkerberos-tests=true -Doidc-auth=enabled -Dseccomp-trap=true
   - ninja -C build -j$JOBS
   - meson test -C build --num-processes $JOBS --no-rebuild
+  tags:
+  - saas-linux-medium-amd64
+  except:
+  - tags
+  - schedules
+  artifacts:
+    expire_in: 1 week
+    untracked: true
+    when: on_failure
+    exclude:
+      - "**/*.tmp"
+
+# Tests seccomp filters under musl/Alpine to catch allocator/syscall gaps
+seccomp/Alpine:
+  stage: testing
+  image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$ALPINE_BUILD
+  script:
+  - apk add --no-cache bash
+  - chmod -R o-w tests/data/raddb
+  - git submodule update --init
+  - meson setup build -Dseccomp-trap=true -Dassume-glibc=false
+  - ninja -C build -j$JOBS
+  - >-
+    meson test -C build --no-rebuild --num-processes 1 --print-errorlogs
+    session-timeout traffic bandwidth
+    oc-aes256-gcm-cipher oc-aes128-gcm-cipher
+    ac-aes128-gcm-cipher ac-aes256-gcm-cipher
+    no-dtls-cipher
   tags:
   - saas-linux-medium-amd64
   except:
@@ -358,6 +408,37 @@ worker-memory-limit/Fedora:
     expire_in: 1 week
     untracked: true
     when: on_failure
+    exclude:
+      - "**/*.tmp"
+
+# The hosted runners' kernels have no MPTCP (CONFIG_MPTCP is not set) and no
+# KVM, so the MPTCP tests skip in the other jobs. Here they run in a
+# virtme-ng guest that boots the Fedora image's kernel under QEMU without KVM
+# (build-images installs the kernel, QEMU and virtme-ng), and fail instead of
+# skipping if MPTCP is missing.
+mptcp/Fedora:
+  stage: testing
+  image: $CI_REGISTRY/$BUILD_IMAGES_PROJECT:$FEDORA_BUILD
+  script:
+  - git submodule update --init
+  - KVER=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-core | tail -n 1)
+  - meson setup build
+  - ninja -C build -j$JOBS
+  - >-
+    vng --run /lib/modules/$KVER/vmlinuz --disable-kvm --cpus 2 --memory 2G
+    --rw --user root --exec "modprobe tun &&
+    OCSERV_TEST_REQUIRE_MPTCP=1 meson test -C build --no-rebuild --verbose
+    test-listen-mptcp test-listen-mptcp-fallback"
+  tags:
+  - saas-linux-medium-amd64
+  except:
+  - tags
+  - schedules
+  artifacts:
+    expire_in: 1 week
+    when: on_failure
+    paths:
+      - build/meson-logs/
 
 minimal:
   stage: testing
@@ -406,7 +487,7 @@ asan/clang/Fedora:
   script:
   - chmod -R o-w tests/data/raddb
   - git submodule update --init
-  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dpam=disabled -Db_lundef=false
+  - CC=clang CFLAGS="-fsanitize=address -fno-optimize-sibling-calls -fno-omit-frame-pointer -g -O1" meson setup build -Dpam=disabled -Db_lundef=false -Dserial-heavy-tests=true
   - ninja -C build -j$JOBS
   - DISABLE_ASAN_BROKEN_TESTS=1 meson test -C build --num-processes $JOBS --no-rebuild
   tags:

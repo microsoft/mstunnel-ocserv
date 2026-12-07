@@ -17,13 +17,13 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <vpn.h>
-#include "pam.h"
-#include <sec-mod-acct.h>
+#include "vpn.h"
+#include "acct/pam.h"
+#include "sec-mod-acct.h"
 
 #include "log.h"
 
@@ -33,8 +33,8 @@
 #include <sys/types.h>
 #include <pwd.h>
 #include <grp.h>
-#include <pcl.h>
-#include <str.h>
+#include "pcl.h"
+#include "str.h"
 #include "auth/pam.h"
 
 static int ocserv_conv(int msg_size, const struct pam_message **msg,
@@ -84,7 +84,8 @@ fail1:
 
 static void pam_acct_close_session(void *vctx, unsigned int auth_method,
 				   const struct common_acct_info_st *ai,
-				   stats_st *stats, unsigned int status)
+				   stats_st *stats, unsigned int status,
+				   bool server_shutdown)
 {
 }
 

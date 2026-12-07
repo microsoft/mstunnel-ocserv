@@ -21,20 +21,20 @@
 #ifndef OC_VPN_H
 #define OC_VPN_H
 
-#include <config.h>
+#include "config.h"
 #include <gnutls/gnutls.h>
 #include <llhttp.h>
-#include <ccan/htable/htable.h>
-#include <ccan/list/list.h>
+#include "ccan/htable/htable.h"
+#include "ccan/list/list.h"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <auth/common.h>
+#include "auth/common.h"
 
-#include <ipc.pb-c.h>
-#include <cfg.pb-c.h>
+#include "ipc.pb-c.h"
+#include "cfg.pb-c.h"
 
 #ifdef __GNUC__
 #define _OCSERV_GCC_VERSION \
@@ -49,6 +49,7 @@
 #endif
 
 #define MAX_MSG_SIZE 16 * 1024
+
 #define DTLS_PROTO_INDICATOR "PSK-NEGOTIATE"
 
 typedef enum { SOCK_TYPE_TCP, SOCK_TYPE_UDP, SOCK_TYPE_UNIX } sock_type_t;
@@ -232,6 +233,7 @@ struct static_cfg_st {
 
 	char *chroot_dir; /* [scope: global (non-reloadable)] where the xml files are served from */
 	char *occtl_socket_file; /* [scope: global (non-reloadable)] */
+	unsigned int use_occtl; /* [scope: global (non-reloadable)] */
 	char *socket_file_prefix; /* [scope: global (non-reloadable)] */
 
 	uid_t uid; /* [scope: global (non-reloadable)] */
@@ -267,6 +269,7 @@ struct static_cfg_st {
 	char *listen_netns_name; /* [scope: global (non-reloadable)] */
 	unsigned int port; /* [scope: global (non-reloadable)] */
 	unsigned int udp_port; /* [scope: global (non-reloadable)] */
+	unsigned int listen_mptcp; /* [scope: global (non-reloadable)] */
 
 	unsigned int sec_mod_scale; /* [scope: global (non-reloadable)] */
 
@@ -300,9 +303,7 @@ struct dtls_st;
 #define LATENCY_WORKER_AGGREGATION_TIME 60
 #endif
 
-#define DEFAULT_CONFIG_ENTRIES 96
-
-#include <tun.h>
+#include "tun.h"
 
 unsigned int extract_prefix(char *network);
 
@@ -311,15 +312,7 @@ unsigned int extract_prefix(char *network);
 #define TOS_UNPACK(x) (x >> 4)
 #define IS_TOS(x) ((x & 0x0f) == 0)
 
-/* Helper structures */
-enum option_types {
-	OPTION_NUMERIC,
-	OPTION_STRING,
-	OPTION_BOOLEAN,
-	OPTION_MULTI_LINE
-};
-
-#include <ip-util.h>
+#include "ip-util.h"
 
 void reload_cfg_file(void *pool, struct list_head *configs,
 		     unsigned int sec_mod);

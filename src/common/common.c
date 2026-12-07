@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -34,7 +34,7 @@
 #include <assert.h>
 #include <nettle/sha1.h>
 #include <nettle/version.h>
-#include "common.h"
+#include "common/common.h"
 #include "defs.h"
 #include "common/base64-helper.h"
 #include "log.h"
@@ -76,6 +76,31 @@ char *calc_safe_id(const uint8_t *data, unsigned int size, char *output,
 	oc_base64_encode((char *)safe_id, 20, output, output_size);
 
 	return output;
+}
+
+/*
+ * Fill 'addr' with the address of the socket of the sec-mod instance with
+ * the given index, under 'socket_base'. main and the workers both derive it
+ * here, so that the workers need only the base and the number of instances
+ * (REQ-IPC-093). 'addr' is left untouched if the name does not fit.
+ */
+int sec_mod_instance_addr(const char *socket_base,
+			  unsigned int sec_mod_instance_index,
+			  struct sockaddr_un *addr, socklen_t *addr_len)
+{
+	struct sockaddr_un tmp;
+	int ret;
+
+	memset(&tmp, 0, sizeof(tmp));
+	tmp.sun_family = AF_UNIX;
+	ret = snprintf(tmp.sun_path, sizeof(tmp.sun_path), "%s.%u", socket_base,
+		       sec_mod_instance_index);
+	if (ret < 0 || (size_t)ret >= sizeof(tmp.sun_path))
+		return -1;
+
+	*addr = tmp;
+	*addr_len = SUN_LEN(&tmp);
+	return 0;
 }
 
 /* Note that meaning slightly changes depending on whether we are
@@ -135,6 +160,14 @@ const char *cmd_request_to_str(unsigned int _cmd)
 		return "latency stats delta";
 	case CMD_SEC_CLI_STATS:
 		return "sm: worker cli stats";
+	case CMD_SEC_OIDC_START:
+		return "sm: oidc start";
+	case CMD_SEC_OIDC_START_REPLY:
+		return "sm: oidc start reply";
+	case CMD_SEC_OIDC_FINISH:
+		return "sm: oidc finish";
+	case CMD_SEC_OIDC_FINISH_REPLY:
+		return "sm: oidc finish reply";
 	case CMD_SEC_AUTH_INIT:
 		return "sm: auth init";
 	case CMD_SEC_AUTH_CONT:

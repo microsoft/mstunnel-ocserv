@@ -1,3 +1,84 @@
+* Version 1.6.1 (released 2026-12-05)
+- DTLS errors end only the DTLS session, not the VPN session (#774)
+- Fixed occasional 80-90% ocserv-worker CPU usage (#767)
+- A keepalive or DPD frame received over TLS no longer makes the worker
+  stop sending over DTLS when no UDP packet arrived for 15 seconds; it did
+  so regardless of switch-to-tcp-timeout (#769)
+- Added the listen-mptcp option: the TCP listening sockets accept Multipath
+  TCP (MPTCP) connections, falling back to TCP with a warning when the
+  kernel does not provide MPTCP.
+- Fixed heap overflow in configuration parsing when a virtual host adds
+  to a multi-line option it inherits (e.g., route or dns), or with 96 or
+  more select-group entries (#770, #773)
+- Prevent GnuTLS from handing its TLS connection to the kTLS until
+  known bugs are fixed (#766)
+- Virtual hosts inherit the select-group labels of the default virtual host.
+  A virtual host's select-group entries replace the inherited ones (#773)
+- The server listens on the addresses it is configured for, whatever address
+  families have an address when it starts (#594)
+- A route of 0.0.0.0/0, is equivalent to default, fixing a regression
+  in 1.6.0.
+- A route = default set in a user's or group's configuration file, or by
+  RADIUS, no longer prevents logins with restrict-user-to-routes: the
+  firewall script was given 'default' as a route and failed (#791).
+- An option set in a virtual host now replaces the value from the top-level
+  configuration, also for options that can be given multiple times (route,
+  no-route, dns, nbns, split-dns, custom-header, included-http-headers) (#770).
+- A virtual host that sets 'auth' no longer inherits 'acct' from the
+  top-level configuration, as it already did not inherit 'enable-auth'.
+  Such a virtual host needs to explicitly set 'acct'.
+- With expose-iroutes, a user with no routes (full tunnel) no longer
+  receives the other users' iroutes as its only routes, which made it a
+  split tunnel.
+- The bundled llhttp was updated to 9.4.3
+- occtl: 'terminate user' invalidates the user's cookies in every sec-mod
+  instance; 'terminate id' fails if the cookie could not be invalidated.
+- occtl accepts only its documented options, and '--socket-file=FILE';
+  any other option prints the usage and exits 1 (it exited 0).
+- occtl: JSON output is always valid, preserves UTF-8 string values, and
+  no longer replaces long values with "(invalid)".
+- occtl no longer supports libGeoIP, whose databases are no longer
+  published; the location lookup uses libmaxminddb only.
+
+
+* Version 1.6.0 (released 2026-10-16)
+- Send the RADIUS session ID as Acct-Session-Id in the Access-Request (#751)
+- Hardened per-user/group configuration file lookup against path-traversal;
+  a malformed per-user/group or default configuration file now causes the
+  affected session to be rejected rather than silently ignored. A configured
+  default-user-conf or default-group-conf file that cannot be opened also
+  now causes session rejection (previously silently ignored).
+- In certificate authentication the user is not prompted for group selection
+  if the certificate provides a single group (#692)
+- Simplified RADIUS Acct-Session-Time calculation to fix inflated time reporting
+  for sessions that reconnected with the same cookie.
+- On TLS 1.3 CSTP sessions, rekey-method = ssl now performs a transparent
+  TLS 1.3 KeyUpdate server-side instead of silently falling back to a full
+  tunnel rebuild on every rekey (#745)
+- Virtual host names longer than 43 characters are no longer silently
+  truncated; such a [vhost:NAME] previously never matched the client's SNI
+  and its clients were served by the default virtual host. Names may now be
+  up to 253 characters (#759)
+- sec-mod now sends a best-effort RADIUS Accounting-Stop for every open
+  session when shutting down (#643)
+- Simplified the radius backend by standardizing in radcli and removing
+  compatibility with legacy radius libraries.
+- IPv4 /31 networks (netmask 255.255.255.254) can now be used for leases as
+  point-to-point links (RFC 3021); previously no address could be leased from
+  them. The server takes the network address and the client the other one.
+- The server-side IPv6 tunnel address is now the network address of
+  ipv6-network (previously the network address + 1). Firewall rules, DNS
+  settings or scripts that reference the server's ::1 tunnel address must be
+  updated. This makes /127 point-to-point networks (RFC 6164) lease the
+  expected address to the client, and a client can no longer be assigned
+  the server's address as part of the first subnet (#714)
+- The oidc authentication method supports the OpenID Connect authorization
+  code flow, selected with mode=browser: openconnect client users log in
+  through a browser. The default, mode=bearer, keeps validating a token
+  the client already holds. OIDC support now requires GnuTLS 3.8.2
+  or later.
+
+
 * Version 1.5.0 (released 2026-06-07)
 - [SECURITY] Fixed unauthenticated heap buffer overflow in the unprivileged
   worker process via an oversized webvpncontext= cookie value (#719)

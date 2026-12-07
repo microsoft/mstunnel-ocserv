@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,32 +29,32 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <system.h>
+#include "common/system.h"
 #include <errno.h>
 #include <limits.h>
 #include <sys/ioctl.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
-#include <tlslib.h>
+#include "tlslib.h"
 #include <sys/un.h>
 #include "gnulib/cloexec.h"
-#include "common.h"
+#include "common/common.h"
 #include "str.h"
 #include "setproctitle.h"
-#include <sec-mod.h>
-#include <route-add.h>
-#include <ip-lease.h>
-#include <proc-search.h>
-#include <ipc.pb-c.h>
-#include <script-list.h>
+#include "sec-mod.h"
+#include "route-add.h"
+#include "ip-lease.h"
+#include "proc-search.h"
+#include "ipc.pb-c.h"
+#include "script-list.h"
 #include <inttypes.h>
 #include <ev.h>
 
-#include <vpn.h>
-#include <tun.h>
-#include <main.h>
-#include <main-ban.h>
-#include <ccan/list/list.h>
+#include "vpn.h"
+#include "tun.h"
+#include "main.h"
+#include "main-ban.h"
+#include "ccan/list/list.h"
 
 int set_tun_mtu(main_server_st *s, struct proc_st *proc, unsigned int mtu)
 {
@@ -233,9 +233,10 @@ int handle_worker_commands(main_server_st *s, struct proc_st *proc)
 {
 	uint8_t cmd;
 	AuthCookieRequestMsg *auth_cookie_req;
+	unsigned int sec_mod_instance_index;
 	size_t length;
 	uint8_t *raw;
-	int ret, raw_len, e;
+	int ret, raw_len, e, result;
 
 	PROTOBUF_ALLOCATOR(pa, proc);
 
@@ -434,12 +435,34 @@ int handle_worker_commands(main_server_st *s, struct proc_st *proc)
 			goto cleanup;
 		}
 
-		proc->sec_mod_instance_index = auth_cookie_req->cookie.data[0] %
-					       s->sec_mod_instance_count;
+		/* validate before reading any cookie byte below; a
+		 * zero-length "required bytes" field unpacks with
+		 * data == NULL, not a zero-length allocation */
+		if (auth_cookie_req->cookie.data == NULL ||
+		    auth_cookie_req->cookie.len != sizeof(proc->sid)) {
+			mslog(s, proc, LOG_ERR,
+			      "received malformed cookie in AUTH_COOKIE_REQ");
+			auth_cookie_request_msg__free_unpacked(auth_cookie_req,
+							       &pa);
+			ret = ERR_BAD_COMMAND;
+			goto cleanup;
+		}
 
-		ret = handle_auth_cookie_req(
-			&s->sec_mod_instances[proc->sec_mod_instance_index],
-			proc, auth_cookie_req);
+		/* the index comes from the client: one which names no
+		 * instance is refused, not wrapped onto another */
+		sec_mod_instance_index = sec_mod_instance_index_get(
+			auth_cookie_req->cookie.data);
+		if (sec_mod_instance_index >= s->sec_mod_instance_count) {
+			mslog(s, proc, LOG_INFO,
+			      "cookie names no sec-mod instance (%u)",
+			      sec_mod_instance_index);
+			result = -1;
+		} else {
+			proc->sec_mod_instance_index = sec_mod_instance_index;
+			result = handle_auth_cookie_req(
+				&s->sec_mod_instances[sec_mod_instance_index],
+				proc, auth_cookie_req);
+		}
 
 		safe_memset(raw, 0, raw_len);
 		safe_memset(auth_cookie_req->cookie.data, 0,
@@ -447,7 +470,7 @@ int handle_worker_commands(main_server_st *s, struct proc_st *proc)
 
 		auth_cookie_request_msg__free_unpacked(auth_cookie_req, &pa);
 
-		ret = handle_cookie_auth_res(s, proc, cmd, ret);
+		ret = handle_cookie_auth_res(s, proc, cmd, result);
 		if (ret < 0) {
 			goto cleanup;
 		}

@@ -35,7 +35,7 @@ eval "${GETPORT}"
 
 if test -z "${IP}";then
 	echo "no IP tool is present"
-	exit 77
+	exit 1
 fi
 
 if test "$(id -u)" != "0";then
@@ -58,7 +58,7 @@ trap finish EXIT
 
 # server address
 OCCTL_SOCKET=./occtl-cpg-$$.socket
-ROUTE1=192.168.4.0/24
+ROUTE1=198.18.4.0/24
 USERNAME=test2
 PASSWORD=test2
 
@@ -103,7 +103,7 @@ if test $? != 0;then
 fi
 cat $OUTFILE
 
-grep "DNS: 1.1.1.1" ${OUTFILE} >/dev/null
+grep -F "DNS: 203.0.113.1" ${OUTFILE} >/dev/null
 if test $? = 0;then
 cat $OUTFILE
 	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
@@ -111,7 +111,7 @@ cat $OUTFILE
 	exit 1
 fi
 
-grep "1.1.1.0/24" ${OUTFILE}|grep Routes >/dev/null
+grep -F "203.0.113.0/24" ${OUTFILE}|grep Routes >/dev/null
 if test $? = 0;then
 	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
 	echo "occtl show user didn't the right routes!"
@@ -150,14 +150,14 @@ if test $? != 0;then
 fi
 cat $OUTFILE
 
-grep "DNS: 1\.1\.1\.1" ${OUTFILE} >/dev/null
+grep "DNS: 203\.0\.113\.1" ${OUTFILE} >/dev/null
 if test $? != 0;then
 	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
 	echo "occtl show user didn't the right DNS address!"
 	exit 1
 fi
 
-grep "1\.1\.1\.0/255\.255\.255\.0" ${OUTFILE}|grep Routes >/dev/null
+grep "203\.0\.113\.0/255\.255\.255\.0" ${OUTFILE}|grep Routes >/dev/null
 if test $? != 0;then
 cat $OUTFILE
 	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
@@ -170,6 +170,33 @@ grep ${CLI_ADDRESS} ${OUTFILE}
 if test $? != 0;then
 	${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME}
 	echo "occtl show user didn't find client address!"
+	exit 1
+fi
+
+test -n "${CLIPID}" && kill $(cat ${CLIPID}) >/dev/null 2>&1
+sleep 2
+
+# A group name containing a path-traversal sequence must not be used to
+# escape config-per-group (REQ-CONFIG-CFG-006); get_sup_config() must reject
+# it and the session must fail to open entirely.
+USERNAME=test6
+PASSWORD=test
+echo " * Connecting with user whose group is a path-traversal sequence (must fail)..."
+rm -f ${CLIPID}
+( echo "${PASSWORD}" | ${CMDNS1} ${OPENCONNECT} ${ADDRESS}:${PORT} -u ${USERNAME} --servercert=pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8= -s ${srcdir}/scripts/vpnc-script --pid-file=${CLIPID} --passwd-on-stdin -b )
+if test $? = 0;then
+	echo "FAIL: connection with a path-traversal group name ('../escape') unexpectedly succeeded"
+	exit 1
+fi
+
+if test -f "${CLIPID}";then
+	echo "FAIL: a client process was left running despite the rejected session"
+	exit 1
+fi
+
+${OCCTL} -s ${OCCTL_SOCKET} show users|grep ${USERNAME}
+if test $? = 0;then
+	echo "FAIL: occtl shows user '${USERNAME}' as connected despite the rejected session"
 	exit 1
 fi
 

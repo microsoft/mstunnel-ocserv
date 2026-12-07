@@ -20,7 +20,7 @@ say so and point to where to verify. Do not guess and present guesses as facts.
 
 ---
 
-## Step 0: Architecture Orientation (Required Before Writing Any Code)
+## Step 1: Architecture Orientation (Required Before Writing Any Code)
 
 Before touching a single file, identify which process your change lives in.
 
@@ -40,6 +40,37 @@ Is it about the TLS session or packet forwarding? → worker.
 For process communication diagrams and the full IPC protocol, read `doc/design.md`.
 This is required reading for any change that touches IPC, session state, or the
 authentication flow.
+
+---
+
+## Step 2: Requirements First (Required Before Writing Code)
+
+`doc/requirements/` is the normative description of what ocserv must do.
+Before writing any code, find the requirement your change falls under:
+
+1. Search `doc/requirements/` for the `REQ-*` / `AC-*` entries covering the
+   behavior you're about to add or fix — use `doc/requirements/README.md`'s
+   document map to find the right file by process/subsystem.
+2. If you are changing behavior an existing requirement describes, update
+   that requirement **first**, before touching implementation code, matching
+   the existing document's ID prefix, category tags, and per-requirement
+   format.
+3. If no requirement covers the new behavior, add one in the appropriate
+   document before writing the implementation.
+4. For a bug fix: if the bug violates an existing requirement, cite its ID
+   in your commit/MR. If it reveals a gap, add or extend a requirement
+   describing the *correct* behavior before fixing the code.
+
+Before opening your MR, self-check the patch against this: load and follow
+`contrib/ai/protocols/code-compliance-audit.md`, treating your own diff as
+the code under audit against `doc/requirements/`. The ocserv-specific
+extensions in that file (document map, ID scheme, the update-before-code
+ordering check, and the `specification-drift` taxonomy in
+`contrib/ai/taxonomies/specification-drift.md`) tell you exactly what to
+check. Any finding classified **D8** (unimplemented requirement) or **D10**
+(constraint violation in code) means the patch is not ready to submit —
+resolve it, by fixing the code or updating the requirement, whichever is
+actually wrong, before opening the MR.
 
 ---
 
@@ -131,6 +162,14 @@ from https://github.com/rustyrussell/ccan rather than writing a custom utility o
 importing a new library. New external library dependencies require a design discussion
 issue before any code is written.
 
+The same applies to ocserv's own code (**REQ-GEN-STYLE-005**): every piece of knowledge
+has a single, authoritative implementation. Before adding a function — or any code that
+encodes/decodes protocol or IPC messages, parses or validates untrusted input, or
+performs authentication/authorization checks — search `src/` (and `tests/common.sh` for
+shell tests) for code that already does it. Call it, generalize it, or move it to a
+shared module and declare it in that module's header — do not re-implement it, however
+short. If sharing is impossible without violating another requirement, say why in the MR.
+
 **7. Do not introduce new configuration formats.**
 All configuration uses the existing INI format (flat `key = value` pairs, bracketed
 sub-sections for per-module options). Do not propose embedded JSON, YAML, or additional
@@ -156,30 +195,35 @@ If your change touches a subsystem with dedicated documentation, read it first:
 
 ### Submitting a Feature
 
-1. **Open an issue first.** Describe the motivation, the proposed design, and which
+1. **Requirements first** — see Step 2 above. Find or add the covering
+   `REQ-*` entry before writing any code.
+2. **Open an issue first.** Describe the motivation, the proposed design, and which
    process it lives in. Wait for maintainer feedback before writing code. Features
    without prior design discussion are often asked to redesign after implementation.
-2. Implement in the correct process (see Step 0).
-3. Add configuration if needed: global options go in `src/config.c`; per-module
+3. Implement in the correct process (see Step 1).
+4. Add configuration if needed: global options go in `src/config.c`; per-module
    options go in a struct in `src/common-config.h` and a parser in `src/subconfig.c`.
-4. Write tests (see checklist below).
-5. Update relevant documentation (`doc/sample.config`, man pages if applicable).
+5. Write tests (see the *Checklist* in `.gitlab/merge_request_templates/Default.md`).
+6. Update relevant documentation (`doc/sample.config`, man pages if applicable).
 
 ### Submitting a Bug Fix
 
-1. **Characterize the symptom precisely** before touching any code:
+1. **Requirements first** — see Step 2 above. If the bug is a requirement
+   violation, cite the `REQ-*` ID; if it reveals a gap, extend or add the
+   requirement before fixing the code.
+2. **Characterize the symptom precisely** before touching any code:
    - Which process emitted the error (main / sec-mod / worker)?
    - Is it deterministic or intermittent?
    - What changed recently that might have introduced it?
-2. **Generate at least 3 hypotheses** for the root cause before investigating any of them.
+3. **Generate at least 3 hypotheses** for the root cause before investigating any of them.
    Include one non-obvious hypothesis (timing, config interaction, allocator mismatch).
-3. **Distinguish root from proximate cause.**
+4. **Distinguish root from proximate cause.**
    Proximate: "null pointer dereference at line X." Root: "the function that
    initializes the pointer silently fails when Y, leaving the caller with an
    uninitialized value." Fix the root cause — if you fix only the proximate cause,
    the root cause will produce a different failure later.
-4. Write a test that reproduces the bug (it must fail before your fix).
-5. Apply the fix. Confirm the test passes and no other tests regress.
+5. Write a test that reproduces the bug (it must fail before your fix).
+6. Apply the fix. Confirm the test passes and no other tests regress.
 
 ### Writing a Test
 
@@ -202,7 +246,7 @@ What requires root and will only run fully in CI:
 - Any test that starts the server (TUN device, process forking, IPC sockets)
 - Authentication flow and TLS/DTLS session tests
 
-In your MR description, state which tests you ran locally and which were deferred
+In a separate MR comment, state which tests you ran locally and which were deferred
 to CI. Do not claim full test coverage if root-requiring tests were skipped.
 
 ### Submitting a Security Fix
@@ -248,28 +292,71 @@ safe to review.
 
 ---
 
+## Protocol: Merge Request Description
+
+The description is what the maintainer reads to decide whether the MR solves
+the agreed problem. It is not a design document or a log of the work. Fill in
+`.gitlab/merge_request_templates/Default.md` (GitLab offers it when the MR is
+opened):
+
+1. **Intent is one paragraph.** 2–3 sentences: the problem (link the issue)
+   and the approach. Everything else — testing notes, decisions to be taken,
+   investigation history, design alternatives, benchmark runs — goes in a
+   separate MR comment, not the description. A limitation buried in page
+   three is hidden, not disclosed.
+2. **Scope is measured against the issue, not the patch.** Before writing
+   it, restate what the issue *and the discussion in its thread* asked for.
+   Then fill in the template's two lines: *Leaves open* (parts of the issue
+   this MR does not address, and why) and *Also changes* (anything beyond the
+   issue: new options, dependencies, rejected configurations, behavior
+   changes). Leave "none" only when that is true.
+3. **Any scope change is a question, not a footnote.** If either line is not
+   "none", keep the MR as Draft until a maintainer confirms the scope in the
+   MR. Common hidden forms:
+   - the new mechanism covers only some variants and the rest stay on the
+     old path (e.g. by transport, auth module, or platform);
+   - a configuration that used to work is now rejected at startup;
+   - a feature becomes conditional on a new or newer dependency.
+4. **The separate comment** lists each decision for the maintainer on one
+   line, including every human-judgment item from the checklist below, and
+   states what ran locally, what is deferred to CI and what was skipped.
+   Link the pipeline; do not paste results.
+
+A partial delivery — even an agreed one — uses `Relates:`, not `Resolves:`.
+
+---
+
 ## Contribution Checklist
 
-The canonical checklist is in `CONTRIBUTING.md` → *Before opening a merge request*.
-The following expands it with agent-specific verification steps.
+The canonical checklist is the *Checklist* section of
+`.gitlab/merge_request_templates/Default.md`. Read it before opening the MR and
+satisfy every item; tick them in the MR description. The items below are
+agent-specific additions, not a replacement.
 
-**Agent-runnable — you must verify these:**
+**Before opening the MR — you must verify these:**
+- [ ] Relevant `REQ-*`/`AC-*` entry found or added in `doc/requirements/`
+  *before* the code change (Step 2)
+- [ ] If an existing requirement's described behavior changed: the requirement
+  was updated first, not left contradicting the code
+- [ ] Self-audit run per Step 2 (`contrib/ai/protocols/code-compliance-audit.md`);
+  no open D8/D10 findings against `doc/requirements/`
 - [ ] Every changed line is independently justifiable — no drive-by refactoring
 - [ ] Original types preserved; no unrelated reformatting
-- [ ] `clang-format --dry-run -Werror` passes on every modified file under `src/` and `tests/`
 - [ ] `ninja -C build` succeeds after each logical fix, not just at the end
-- [ ] Local tests run; output checked for `OK` vs `SKIP` — skipped tests listed in MR description
-- [ ] Every commit has `Signed-off-by: Your Name <email@example.com>`
-- [ ] New test case added and registered in `tests/meson.build`
-- [ ] Both a **positive** test (correct behavior) and a **negative** test (bad input rejected)
-- [ ] No new Linux-specific syscalls without `#ifdef __linux__` guard
-- [ ] MR description states which tests were run locally and which are deferred to CI
+- [ ] Local test output checked for `OK` vs `SKIP`; a run with skips is partial
 
-**Human-judgment — flag these in your MR description:**
+**In the MR (see Protocol: Merge Request Description):**
+- [ ] Scope's *Leaves open* and *Also changes* lines filled in; if either is
+  not "none", the MR stays Draft until a maintainer confirms the scope
+- [ ] A separate MR comment states the tests run locally, those deferred to
+  CI and those skipped, and lists the human-judgment items below as decisions
+
+**Human-judgment — flag these as decisions in that comment:**
 - Any change that crosses a process privilege boundary
 - New syscalls added to the worker path (maintainer must review seccomp filter)
 - New auth or accounting method (requires design sign-off before merge)
 - TLS/DTLS behavior changes
+- Changes to cookie or SID handling
 
 ---
 

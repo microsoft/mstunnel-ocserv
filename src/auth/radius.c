@@ -18,28 +18,24 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <vpn.h>
+#include "vpn.h"
 #include <ctype.h>
 #include <arpa/inet.h> /* inet_ntop */
 #include "radius.h"
 #include "auth/common.h"
 #include "str.h"
-#include <ccan/hash/hash.h>
+#include "ccan/hash/hash.h"
 
 #ifdef HAVE_RADIUS
 
 #include "common-config.h"
 
-#ifdef LEGACY_RADIUS
-#include <freeradius-client.h>
-#else
 #include <radcli/radcli.h>
-#endif
 
 #ifndef VENDOR_BIT_SIZE
 #define VENDOR_BIT_SIZE 16
@@ -58,15 +54,6 @@
 /* Roaring Penguin */
 #define RP_UPSTREAM_SPEED_LIMIT VATTRID_SET(1, 10055)
 #define RP_DOWNSTREAM_SPEED_LIMIT VATTRID_SET(2, 10055)
-
-#if defined(LEGACY_RADIUS)
-#ifndef PW_DELEGATED_IPV6_PREFIX
-#define PW_DELEGATED_IPV6_PREFIX 123
-#endif
-#ifndef PW_ACCT_INTERIM_INTERVAL
-#define PW_ACCT_INTERIM_INTERVAL 85
-#endif
-#endif
 
 #if RADCLI_VERSION_NUMBER < 0x010207
 #define CHALLENGE_RC 3
@@ -130,7 +117,7 @@ static void radius_vhost_deinit(void *_vctx)
 static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 			    const common_auth_init_st *info)
 {
-	struct radius_ctx_st *pctx;
+	struct radius_st *pctx;
 	char *default_realm;
 	struct radius_vhost_ctx *vctx = _vctx;
 
@@ -139,7 +126,7 @@ static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 		return ERR_AUTH_FAIL;
 	}
 
-	pctx = talloc_zero(pool, struct radius_ctx_st);
+	pctx = talloc_zero(pool, struct radius_st);
 	if (pctx == NULL)
 		return ERR_AUTH_FAIL;
 
@@ -167,6 +154,9 @@ static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 		strlcpy(pctx->user_agent, info->user_agent,
 			sizeof(pctx->user_agent));
 
+	if (info->sid)
+		strlcpy(pctx->sid, info->sid, sizeof(pctx->sid));
+
 	*ctx = pctx;
 
 	return ERR_AUTH_CONTINUE;
@@ -175,7 +165,7 @@ static int radius_auth_init(void **ctx, void *pool, void *_vctx,
 static int radius_auth_group(void *ctx, const char *suggested, char *groupname,
 			     int groupname_size)
 {
-	struct radius_ctx_st *pctx = ctx;
+	struct radius_st *pctx = ctx;
 	unsigned int i;
 
 	groupname[0] = 0;
@@ -209,7 +199,7 @@ static int radius_auth_user(void *ctx, char *username, int username_size)
 	return -1;
 }
 
-static void append_route(struct radius_ctx_st *pctx, const char *route,
+static void append_route(struct radius_st *pctx, const char *route,
 			 unsigned int len)
 {
 	unsigned int i;
@@ -242,7 +232,7 @@ static void append_route(struct radius_ctx_st *pctx, const char *route,
 }
 
 /* Parses group of format "OU=group1<sep>group2<sep>group3" */
-static void parse_groupnames(struct radius_ctx_st *pctx, char *full)
+static void parse_groupnames(struct radius_st *pctx, char *full)
 {
 	char *p, *p2;
 	const char *sep = pctx->vctx->group_separator;
@@ -292,7 +282,7 @@ static void parse_groupnames(struct radius_ctx_st *pctx, char *full)
  */
 static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
 {
-	struct radius_ctx_st *pctx = ctx;
+	struct radius_st *pctx = ctx;
 	VALUE_PAIR *send = NULL, *recvd = NULL;
 	uint32_t service;
 	char route[72];
@@ -373,6 +363,22 @@ static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
 			__func__, __LINE__, pctx->username);
 		ret = ERR_AUTH_FAIL;
 		goto cleanup;
+	}
+
+	/* RFC 2866 (5.5) allows an Access-Request to carry Acct-Session-Id and
+	 * requires the same value in the session's Accounting-Requests. Sending
+	 * it already at authentication time lets the RADIUS server correlate the
+	 * two exchanges by a single per-session key (#751). */
+	if (pctx->sid[0] != 0) {
+		if (rc_avpair_add(pctx->vctx->rh, &send, PW_ACCT_SESSION_ID,
+				  pctx->sid, -1, 0) == NULL) {
+			oc_syslog(
+				LOG_ERR,
+				"%s:%u: error in constructing radius message for user '%s'",
+				__func__, __LINE__, pctx->username);
+			ret = ERR_AUTH_FAIL;
+			goto cleanup;
+		}
 	}
 
 	if (pctx->user_agent[0] != 0) {
@@ -457,7 +463,8 @@ static int radius_auth_pass(void *ctx, const char *pass, unsigned int pass_len)
 						sizeof(pctx->ipv6_net));
 				}
 			} else if (vp->attribute == PW_DELEGATED_IPV6_PREFIX &&
-				   vp->type == PW_TYPE_IPV6PREFIX) {
+				   vp->type == PW_TYPE_IPV6PREFIX &&
+				   vp->lvalue > 2 && vp->lvalue <= 18) {
 				/* Delegated-IPv6-Prefix */
 				if (inet_ntop(AF_INET6, vp->strvalue,
 					      pctx->ipv6,
@@ -652,7 +659,7 @@ cleanup:
 
 static int radius_auth_msg(void *ctx, void *pool, passwd_msg_st *pst)
 {
-	struct radius_ctx_st *pctx = ctx;
+	struct radius_st *pctx = ctx;
 	size_t prompt_hash = 0;
 
 	if (pctx->pass_msg[0] != 0)
@@ -676,7 +683,7 @@ static int radius_auth_msg(void *ctx, void *pool, passwd_msg_st *pst)
 
 static void radius_auth_deinit(void *ctx)
 {
-	struct radius_ctx_st *pctx = ctx;
+	struct radius_st *pctx = ctx;
 
 	talloc_free(pctx);
 }

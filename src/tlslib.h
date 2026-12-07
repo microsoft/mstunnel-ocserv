@@ -24,8 +24,8 @@
 
 #include <gnutls/gnutls.h>
 #include <gnutls/pkcs11.h>
-#include <vpn.h>
-#include <ccan/htable/htable.h>
+#include "vpn.h"
+#include "ccan/htable/htable.h"
 #include <errno.h>
 
 #if GNUTLS_VERSION_NUMBER < 0x030200
@@ -118,8 +118,6 @@ size_t tls_get_overhead(gnutls_protocol_t, gnutls_cipher_algorithm_t,
 #define CSTP_FATAL_ERR(ws, err) CSTP_FATAL_ERR_CMD(ws, err, exit(EXIT_FAILURE))
 
 void tls_close(gnutls_session_t session);
-
-unsigned int tls_has_session_cert(struct worker_st *ws);
 
 void tls_fatal_close(gnutls_session_t session, gnutls_alert_description_t a);
 

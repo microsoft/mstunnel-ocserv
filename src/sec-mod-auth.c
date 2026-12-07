@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,25 +33,24 @@
 #include <sys/ioctl.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
-#include <tlslib.h>
-#include <script-list.h>
-#include <ip-lease.h>
+#include "tlslib.h"
+#include "script-list.h"
+#include "ip-lease.h"
 #include "str.h"
 
-#include <vpn.h>
-#include <tun.h>
-#include <main.h>
-#include <ccan/list/list.h>
-#include <sec-mod-auth.h>
-#include <auth/plain.h>
-#include <common.h>
-#include <auth/pam.h>
-#include <sec-mod.h>
-#include <vpn.h>
-#include <base64-helper.h>
-#include <sec-mod-sup-config.h>
-#include <sec-mod-acct.h>
-#include <hmac.h>
+#include "vpn.h"
+#include "tun.h"
+#include "main.h"
+#include "ccan/list/list.h"
+#include "sec-mod-auth.h"
+#include "auth/plain.h"
+#include "common/common.h"
+#include "auth/pam.h"
+#include "sec-mod.h"
+#include "common/base64-helper.h"
+#include "sec-mod-sup-config.h"
+#include "sec-mod-acct.h"
+#include "common/hmac.h"
 
 #ifdef HAVE_GSSAPI
 #include <gssapi/gssapi.h>
@@ -466,7 +465,6 @@ static void stats_add_to(stats_st *dst, stats_st *src1, stats_st *src2)
 {
 	dst->bytes_out = src1->bytes_out + src2->bytes_out;
 	dst->bytes_in = src1->bytes_in + src2->bytes_in;
-	dst->uptime = src1->uptime + src2->uptime;
 }
 
 static int send_failed_session_open_reply(sec_mod_st *sec, int fd)
@@ -509,6 +507,13 @@ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
 		seclog(sec, LOG_ERR,
 		       "auth session open but with illegal sid size (%d)!",
 		       (int)req->sid.len);
+		return send_failed_session_open_reply(sec, fd);
+	}
+
+	if (sec_mod_instance_index_get(req->sid.data) !=
+	    sec->sec_mod_instance_index) {
+		seclog(sec, LOG_INFO,
+		       "session open but with SID of another instance!");
 		return send_failed_session_open_reply(sec, fd);
 	}
 
@@ -609,6 +614,7 @@ int handle_secm_session_open_cmd(sec_mod_st *sec, int fd,
 		seclog(sec, LOG_ERR, "error in sending session reply");
 		return ERR_BAD_COMMAND; /* we desync */
 	}
+	e->discon_reason = 0;
 	talloc_free(lpool);
 
 	seclog(sec, LOG_INFO, "%sinitiating session for user '%s' " SESSION_STR,
@@ -655,9 +661,11 @@ int handle_secm_session_close_cmd(sec_mod_st *sec, int fd,
 				(pack_func)cli_stats_msg__pack);
 	}
 
-	if (req->has_uptime && req->uptime > e->stats.uptime) {
-		e->stats.uptime = req->uptime;
-	}
+	/* Acct-Session-Time is the wall-clock lifetime of the logical session
+	 * (now - e->created). Snapshot it at disconnect so the Stop does not
+	 * also count the cookie-timeout period during which the session lingers
+	 * with no connected worker. */
+	e->acct_info.uptime = time(NULL) - e->created;
 	if (req->has_bytes_in && req->bytes_in > e->stats.bytes_in) {
 		e->stats.bytes_in = req->bytes_in;
 	}
@@ -745,8 +753,6 @@ int handle_sec_auth_stats_cmd(sec_mod_st *sec, const CliStatsMsg *req,
 		e->stats.bytes_in = req->bytes_in;
 	if (req->bytes_out > e->stats.bytes_out)
 		e->stats.bytes_out = req->bytes_out;
-	if (req->uptime > e->stats.uptime)
-		e->stats.uptime = req->uptime;
 
 	if (req->has_discon_reason && req->discon_reason != 0) {
 		e->discon_reason = req->discon_reason;
@@ -769,6 +775,9 @@ int handle_sec_auth_stats_cmd(sec_mod_st *sec, const CliStatsMsg *req,
 	if (req->ipv6)
 		strlcpy(e->acct_info.ipv6, req->ipv6,
 			sizeof(e->acct_info.ipv6));
+
+	/* live wall-clock session lifetime for this interim update */
+	e->acct_info.uptime = time(NULL) - e->created;
 
 	e->vhost->static_config.acct.amod->session_stats(
 		e->vhost_acct_ctx, e->auth_type, &e->acct_info, &totals);
@@ -870,11 +879,106 @@ static int set_module(sec_mod_st *sec, vhost_cfg_st *vhost, client_entry_st *e,
 	return -1;
 }
 
+/* The module which handles browser logins on this virtual host, if any. */
+static const struct auth_mod_st *find_sso_module(vhost_cfg_st *vhost,
+						 void **auth_ctx)
+{
+	unsigned int i;
+
+	for (i = 0; i < vhost->static_config.auth_methods; i++) {
+		if (vhost->static_config.auth[i].enabled &&
+		    vhost->static_config.auth[i].amod != NULL &&
+		    vhost->static_config.auth[i].amod->sso_start != NULL) {
+			*auth_ctx = vhost->static_config.auth[i].auth_ctx;
+			return vhost->static_config.auth[i].amod;
+		}
+	}
+
+	return NULL;
+}
+
+int handle_sec_oidc_start(int cfd, sec_mod_st *sec, const SecOidcStartMsg *req)
+{
+	SecOidcStartReplyMsg rep = SEC_OIDC_START_REPLY_MSG__INIT;
+	const struct auth_mod_st *amod;
+	void *auth_ctx = NULL;
+	void *lpool;
+	char *url = NULL;
+	char *state = NULL;
+	int ret;
+
+	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
+
+	lpool = talloc_new(sec);
+	if (lpool == NULL)
+		return ERR_BAD_COMMAND;
+
+	if (amod == NULL) {
+		seclog(sec, LOG_NOTICE,
+		       "no authentication method supports a browser login");
+	} else if (amod->sso_start(auth_ctx, lpool, &sec->sso_key,
+				   req->remote_ip, req->strap_dh_pubkey, &url,
+				   &state) == 0) {
+		rep.ok = 1;
+		rep.authorization_url = url;
+		rep.state = state;
+	}
+
+	ret = send_msg(
+		lpool, cfd, CMD_SEC_OIDC_START_REPLY, &rep,
+		(pack_size_func)sec_oidc_start_reply_msg__get_packed_size,
+		(pack_func)sec_oidc_start_reply_msg__pack);
+	if (ret < 0)
+		seclog(sec, LOG_ERR, "could not send oidc start reply");
+
+	talloc_free(lpool);
+	return ret;
+}
+
+int handle_sec_oidc_finish(int cfd, sec_mod_st *sec,
+			   const SecOidcFinishMsg *req)
+{
+	SecOidcFinishReplyMsg rep = SEC_OIDC_FINISH_REPLY_MSG__INIT;
+	const struct auth_mod_st *amod;
+	void *auth_ctx = NULL;
+	void *lpool;
+	char *token = NULL;
+	char *sso_token = NULL;
+	int ret;
+
+	amod = find_sso_module(find_vhost(sec->vconfig, req->vhost), &auth_ctx);
+
+	lpool = talloc_new(sec);
+	if (lpool == NULL)
+		return ERR_BAD_COMMAND;
+
+	if (amod == NULL) {
+		seclog(sec, LOG_NOTICE,
+		       "no authentication method supports a browser login");
+	} else if (amod->sso_finish(auth_ctx, lpool, &sec->sso_key, req->code,
+				    req->state, &token, &sso_token) == 0) {
+		rep.ok = 1;
+		rep.token = token;
+		rep.sso_token = sso_token;
+	}
+
+	ret = send_msg(
+		lpool, cfd, CMD_SEC_OIDC_FINISH_REPLY, &rep,
+		(pack_size_func)sec_oidc_finish_reply_msg__get_packed_size,
+		(pack_func)sec_oidc_finish_reply_msg__pack);
+	if (ret < 0)
+		seclog(sec, LOG_ERR, "could not send oidc finish reply");
+
+	talloc_free(lpool);
+	return ret;
+}
+
 int handle_sec_auth_init(int cfd, sec_mod_st *sec, const SecAuthInitMsg *req,
 			 pid_t pid)
 {
 	int ret = -1;
 	client_entry_st *e;
+	client_entry_st *old;
 	unsigned int i;
 	unsigned int need_continue = 0;
 	vhost_cfg_st *vhost;
@@ -921,6 +1025,37 @@ int handle_sec_auth_init(int cfd, sec_mod_st *sec, const SecAuthInitMsg *req,
 		return -1;
 	}
 
+	/* A conforming worker only re-sends SEC_AUTH_INIT on the same pid
+	 * after a terminal failure of a previous attempt (PS_AUTH_FAILED,
+	 * e.g. GSSAPI/certificate falling back to the next auth method). Any
+	 * other match means a client_entry_st is already attached to this
+	 * pid and mid-flight or already authenticated - not something a
+	 * conforming worker does, so treat it as a protocol violation rather
+	 * than silently allowing a second entry to accumulate.
+	 *
+	 * in_use == 0 is required in addition to PS_AUTH_FAILED because
+	 * status alone does not imply no session is open:
+	 * handle_sec_auth_ban_ip_reply() can set PS_AUTH_FAILED on an entry
+	 * with an open session (in_use > 0) on a non-OK ban reply, and
+	 * deleting that entry would desync it from the session main still
+	 * holds.
+	 */
+	old = find_client_entry_by_pid(sec, pid);
+	if (old != NULL) {
+		if (old->status == PS_AUTH_FAILED && old->in_use == 0) {
+			del_client_entry(sec, old);
+		} else {
+			seclog(sec, LOG_NOTICE,
+			       "worker pid %u sent a new auth init while a previous one (status %s) is still attached to it - dropping connection",
+			       (unsigned int)pid,
+			       ps_status_to_str(old->status, 0));
+			sec_mod_add_score_to_ip(
+				sec, old, old->acct_info.remote_ip,
+				old->vhost->config->ban_points_wrong_password);
+			return -1;
+		}
+	}
+
 	e = new_client_entry(sec, vhost, req->remote_ip, pid);
 	if (e == NULL) {
 		seclog(sec, LOG_ERR, "cannot initialize memory");
@@ -937,10 +1072,13 @@ int handle_sec_auth_init(int cfd, sec_mod_st *sec, const SecAuthInitMsg *req,
 	if (e->module) {
 		common_auth_init_st st;
 
+		st.sso_key = &sec->sso_key;
 		st.username = req->user_name;
 		st.ip = req->remote_ip;
 		st.our_ip = req->our_ip;
 		st.user_agent = req->user_agent;
+		st.sid = e->acct_info.safe_id;
+		st.oidc_token = req->oidc_token;
 		st.id = pid;
 
 		ret = e->module->auth_init(&e->auth_ctx, e, e->vhost_auth_ctx,
@@ -1031,7 +1169,8 @@ cleanup:
 	return handle_sec_auth_res(cfd, sec, e, ret);
 }
 
-void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e)
+void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e,
+			  bool server_shutdown)
 {
 	vhost_cfg_st *vhost;
 
@@ -1045,7 +1184,7 @@ void sec_auth_user_deinit(sec_mod_st *sec, client_entry_st *e)
 	    e->session_is_open != 0) {
 		vhost->static_config.acct.amod->close_session(
 			e->vhost_acct_ctx, e->auth_type, &e->acct_info,
-			&e->saved_stats, e->discon_reason);
+			&e->saved_stats, e->discon_reason, server_shutdown);
 	}
 
 	if (e->auth_ctx != NULL) {

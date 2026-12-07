@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,18 +28,18 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <system.h>
+#include "common/system.h"
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include "gnulib/cloexec.h"
-#include <script-list.h>
+#include "script-list.h"
 
 #include <gnutls/x509.h>
 #include <gnutls/crypto.h>
-#include <tlslib.h>
+#include "tlslib.h"
 #include "setproctitle.h"
 #ifdef HAVE_LIBWRAP
 #include <tcpd.h>
@@ -50,22 +50,22 @@
 #ifdef HAVE_LIBSYSTEMD
 #include <systemd/sd-daemon.h>
 #endif
-#include <main.h>
-#include <main-ctl.h>
-#include <main-ban.h>
-#include <route-add.h>
-#include <worker.h>
-#include <proc-search.h>
-#include <tun.h>
+#include "main.h"
+#include "main-ctl.h"
+#include "main-ban.h"
+#include "route-add.h"
+#include "worker.h"
+#include "proc-search.h"
+#include "tun.h"
 #include <grp.h>
-#include <ip-lease.h>
-#include <ccan/list/list.h>
-#include <hmac.h>
-#include <base64-helper.h>
-#include <snapshot.h>
-#include <main-limits.h>
-#include <sockdiag.h>
-#include <namespace.h>
+#include "ip-lease.h"
+#include "ccan/list/list.h"
+#include "common/hmac.h"
+#include "common/base64-helper.h"
+#include "common/snapshot.h"
+#include "main-limits.h"
+#include "common/sockdiag.h"
+#include "namespace.h"
 
 #ifdef HAVE_GSSAPI
 #include <libtasn1.h>
@@ -165,6 +165,61 @@ static void set_common_socket_options(int fd)
 	set_cloexec_flag(fd, 1);
 }
 
+#ifdef __linux__
+/* Not in <netinet/in.h> before glibc 2.32 and musl 1.2.2 (e.g. Ubuntu 20.04);
+ * the value is fixed by the Linux UAPI (include/uapi/linux/in.h).
+ */
+#ifndef IPPROTO_MPTCP
+#define IPPROTO_MPTCP 262
+#endif /* IPPROTO_MPTCP */
+
+static int socket_mptcp(struct netns_fds *netns, int family)
+{
+	return socket_netns(netns, family, SOCK_STREAM, IPPROTO_MPTCP);
+}
+
+#ifdef HAVE_LIBSYSTEMD
+static bool is_mptcp_socket(int fd)
+{
+	int proto = 0;
+	socklen_t len = sizeof(proto);
+
+	return getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &len) == 0 &&
+	       proto == IPPROTO_MPTCP;
+}
+#endif /* HAVE_LIBSYSTEMD */
+#else /* !__linux__ */
+static int socket_mptcp(struct netns_fds *netns, int family)
+{
+	errno = EPROTONOSUPPORT;
+	return -1;
+}
+#endif /* __linux__ */
+
+/* With listen-mptcp, TCP listeners are MPTCP sockets. The kernel refuses them
+ * with EPROTONOSUPPORT (no MPTCP support), ENOPROTOOPT (net.mptcp.enabled=0)
+ * or EINVAL (Linux < 5.6); listen with TCP then, so that the option never
+ * prevents the server from starting.
+ */
+static int listen_socket(struct static_cfg_st *sconfig, struct netns_fds *netns,
+			 const struct addrinfo *ptr)
+{
+	int s;
+
+	if (ptr->ai_socktype == SOCK_STREAM && sconfig->listen_mptcp) {
+		s = socket_mptcp(netns, ptr->ai_family);
+		if (s >= 0)
+			return s;
+		oc_syslog(LOG_WARNING,
+			  "listen-mptcp: cannot create an MPTCP socket (%s), "
+			  "listening with TCP",
+			  strerror(errno));
+	}
+
+	return socket_netns(netns, ptr->ai_family, ptr->ai_socktype,
+			    ptr->ai_protocol);
+}
+
 static int _listen_ports(void *pool, struct static_cfg_st *sconfig,
 			 ReloadableConfig *rconfig, struct addrinfo *res,
 			 struct listen_list_st *list, struct netns_fds *netns)
@@ -190,8 +245,7 @@ static int _listen_ports(void *pool, struct static_cfg_st *sconfig,
 				human_addr(ptr->ai_addr, ptr->ai_addrlen, buf,
 					   sizeof(buf)));
 
-		s = socket_netns(netns, ptr->ai_family, ptr->ai_socktype,
-				 ptr->ai_protocol);
+		s = listen_socket(sconfig, netns, ptr);
 		if (s < 0) {
 			perror("socket() failed");
 			continue;
@@ -298,6 +352,13 @@ static int listen_ports(void *pool, struct static_cfg_st *sconfig,
 			if (type == SOCK_DGRAM)
 				set_udp_socket_options(rconfig, fd, family);
 
+			if (type == SOCK_STREAM && sconfig->listen_mptcp &&
+			    !is_mptcp_socket(fd))
+				oc_syslog(LOG_WARNING,
+					  "listen-mptcp has no effect on the "
+					  "socket passed by systemd; use "
+					  "SocketProtocol=mptcp in the unit");
+
 			/* obtain socket params */
 			tmp_sock_len = sizeof(tmp_sock);
 			ret = getsockname(fd, (struct sockaddr *)&tmp_sock,
@@ -362,11 +423,11 @@ static int listen_ports(void *pool, struct static_cfg_st *sconfig,
 
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_socktype = SOCK_STREAM;
-		hints.ai_flags = AI_PASSIVE
-#ifdef AI_ADDRCONFIG
-				 | AI_ADDRCONFIG
-#endif
-			;
+		/* No AI_ADDRCONFIG: the address families that have an
+		 * address when the server starts must not decide where it
+		 * listens. An address the host cannot use fails in socket()
+		 * or bind() and is skipped. */
+		hints.ai_flags = AI_PASSIVE;
 
 		ret = getaddrinfo(sconfig->listen_host, portname, &hints, &res);
 		if (ret != 0) {
@@ -384,7 +445,7 @@ static int listen_ports(void *pool, struct static_cfg_st *sconfig,
 	}
 
 	if (list->total == 0) {
-		fprintf(stderr, "Could not listen to any TCP or UNIX ports\n");
+		fprintf(stderr, "Could not listen to any TCP ports\n");
 		exit(EXIT_FAILURE);
 	}
 
@@ -393,11 +454,7 @@ static int listen_ports(void *pool, struct static_cfg_st *sconfig,
 
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_socktype = SOCK_DGRAM;
-		hints.ai_flags = AI_PASSIVE
-#ifdef AI_ADDRCONFIG
-				 | AI_ADDRCONFIG
-#endif
-			;
+		hints.ai_flags = AI_PASSIVE;
 
 		ret = getaddrinfo(sconfig->udp_listen_host, portname, &hints,
 				  &res);
@@ -1084,6 +1141,7 @@ static void reload_sig_watcher_cb(struct ev_loop *loop, ev_signal *w,
 		ret = secmod_reload(&s->sec_mod_instances[i]);
 		if (ret < 0) {
 			mslog(s, NULL, LOG_ERR, "could not reload sec-mod!");
+			s->abnormal_exit = 1;
 			ev_feed_signal_event(loop, SIGTERM);
 		}
 	}
@@ -1170,8 +1228,7 @@ static void listen_watcher_cb(EV_P_ ev_io *w, int revents)
 			return;
 		}
 
-		if (ws->conn_type != SOCK_TYPE_UNIX &&
-		    !GETRCONFIG(s)->listen_proxy_proto) {
+		if (!GETRCONFIG(s)->listen_proxy_proto) {
 			memset(&ws->our_addr, 0, sizeof(ws->our_addr));
 			ws->our_addr_len = sizeof(ws->our_addr);
 			if (getsockname(fd, (struct sockaddr *)&ws->our_addr,
@@ -1264,9 +1321,11 @@ static void listen_watcher_cb(EV_P_ ev_io *w, int revents)
 				      hmac_components,
 				      (uint8_t *)ws->sec_auth_init_hmac);
 
-			// Clear the HMAC key
+			// Clear the keys, the worker must not have them
 			safe_memset((uint8_t *)s->hmac_key, 0,
 				    sizeof(s->hmac_key));
+			safe_memset((uint8_t *)s->sso_key, 0,
+				    sizeof(s->sso_key));
 
 			if (!set_env_from_ws(s))
 				exit(EXIT_FAILURE);
@@ -1387,6 +1446,7 @@ static void sec_mod_watcher_cb(EV_P_ ev_io *w, int revents)
 	if (ret < 0) { /* bad commands from sec-mod are unacceptable */
 		mslog(s, NULL, LOG_ERR, "error in command from sec-mod");
 		ev_io_stop(loop, w);
+		s->abnormal_exit = 1;
 		ev_feed_signal_event(loop, SIGTERM);
 	}
 }
@@ -1463,7 +1523,6 @@ int main(int argc, char *argv[])
 	int e;
 	struct listener_st *ltmp = NULL;
 	int ret, flags;
-	char *p;
 	void *worker_pool;
 	void *main_pool, *config_pool;
 	main_server_st *s;
@@ -1519,6 +1578,11 @@ int main(int argc, char *argv[])
 
 	if (!hmac_init_key(sizeof(s->hmac_key), (uint8_t *)(s->hmac_key))) {
 		fprintf(stderr, "unable to generate hmac key\n");
+		exit(EXIT_FAILURE);
+	}
+
+	if (!hmac_init_key(sizeof(s->sso_key), (uint8_t *)(s->sso_key))) {
+		fprintf(stderr, "unable to generate sso key\n");
 		exit(EXIT_FAILURE);
 	}
 
@@ -1644,6 +1708,13 @@ int main(int argc, char *argv[])
 			// If it's unlimited, the use processor count.
 			s->sec_mod_instance_count = processor_count;
 		}
+
+		if (s->sec_mod_instance_count > MAX_SEC_MOD_INSTANCES) {
+			mslog(s, NULL, LOG_NOTICE,
+			      "limiting the sec-mod instances to %u, from %u",
+			      MAX_SEC_MOD_INSTANCES, s->sec_mod_instance_count);
+			s->sec_mod_instance_count = MAX_SEC_MOD_INSTANCES;
+		}
 	}
 
 	s->sec_mod_instances = talloc_zero_array(s, sec_mod_instance_st,
@@ -1684,17 +1755,22 @@ int main(int argc, char *argv[])
 	}
 	ms_sleep(100); /* give some time for sec-mod to initialize */
 
+	/* if we are on chroot make the socket file path relative */
+	s->secmod_socket_base = secmod_socket_file_name(GETSCONFIG(s));
+	if (GETSCONFIG(s)->chroot_dir)
+		while (*s->secmod_socket_base == '/')
+			s->secmod_socket_base++;
+
 	for (i = 0; i < s->sec_mod_instance_count; i++) {
-		s->sec_mod_instances[i].secmod_addr.sun_family = AF_UNIX;
-		p = s->sec_mod_instances[i].socket_file;
-		if (GETSCONFIG(s)
-			    ->chroot_dir) /* if we are on chroot make the socket file path relative */
-			while (*p == '/')
-				p++;
-		strlcpy(s->sec_mod_instances[i].secmod_addr.sun_path, p,
-			sizeof(s->sec_mod_instances[i].secmod_addr.sun_path));
-		s->sec_mod_instances[i].secmod_addr_len =
-			SUN_LEN(&s->sec_mod_instances[i].secmod_addr);
+		if (sec_mod_instance_addr(
+			    s->secmod_socket_base, i,
+			    &s->sec_mod_instances[i].secmod_addr,
+			    &s->sec_mod_instances[i].secmod_addr_len) < 0) {
+			mslog(s, NULL, LOG_ERR,
+			      "too long socket-file; cannot use it: %s",
+			      s->secmod_socket_base);
+			exit(EXIT_FAILURE);
+		}
 	}
 
 	/* initialize memory for worker process */
@@ -1810,13 +1886,19 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "cannot close listen namespaces\n");
 		exit(EXIT_FAILURE);
 	}
+
+	if (s->abnormal_exit) {
+		fprintf(stderr, "error detected\n");
+		exit(EXIT_FAILURE);
+	}
+
 	clear_lists(s);
 	clear_vhosts(s->vconfig);
 	talloc_free(s->config_pool);
 	talloc_free(s->main_pool);
 	closelog();
 
-	return s->abnormal_exit ? EXIT_FAILURE : 0;
+	return 0;
 }
 
 extern char **pam_auth_group_list;
@@ -1844,6 +1926,9 @@ static bool set_env_from_ws(main_server_st *s)
 
 	msg.secmod_addr.data = (uint8_t *)&ws->secmod_addr;
 	msg.secmod_addr.len = ws->secmod_addr_len;
+	msg.secmod_socket_base = (char *)s->secmod_socket_base;
+	msg.secmod_count = s->sec_mod_instance_count;
+
 	msg.cmd_fd = ws->cmd_fd;
 	msg.conn_fd = ws->conn_fd;
 	msg.conn_type = (WorkerStartupMsg__CONNTYPE)ws->conn_type;

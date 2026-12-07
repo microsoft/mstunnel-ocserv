@@ -35,7 +35,7 @@ eval "${GETPORT}"
 
 if test -z "${IP}";then
 	echo "no IP tool is present"
-	exit 77
+	exit 1
 fi
 
 if test "$(id -u)" != "0";then
@@ -57,6 +57,8 @@ OCCTL_SOCKET=./occtl-defvhost-$$.socket
 USERNAME=vhost
 
 . `dirname $0`/random-net.sh
+alloc_vpnnet4 VPNNET2
+alloc_vpnnet4 VPNNET3
 . `dirname $0`/ns.sh
 
 # Run servers

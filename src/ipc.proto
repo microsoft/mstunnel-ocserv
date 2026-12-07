@@ -137,7 +137,9 @@ message cli_stats_msg
 	required uint64 bytes_in = 1;
 	required uint64 bytes_out = 2;
 	optional bytes sid = 3;
-	required int64 uptime = 4;
+	/* field 4 (uptime) removed: session uptime is derived from the
+	 * session creation time in sec-mod, not reported by the worker */
+	reserved 4;
 	optional string remote_ip = 5;
 	optional string ipv4 = 6;
 	optional string ipv6 = 7;
@@ -180,6 +182,14 @@ message worker_startup_msg
 	repeated string pam_auth_group_list = 12;
 	repeated string gssapi_auth_group_list = 13;
 	repeated string plain_auth_group_list = 14;
+	/* the base name of the sockets of the sec-mod instances and their
+	 * number, from which sec_mod_instance_addr() gives the address of
+	 * each; a browser login is routed to the instance which started
+	 * it, rather than to the one secmod_addr names */
+	required string secmod_socket_base = 15;
+	/* at most MAX_SEC_MOD_INSTANCES, which fits in 16 bits; protobuf
+	 * has no 16-bit type */
+	required uint32 secmod_count = 16;
 }
 
 /* SESSION_INFO */
@@ -261,6 +271,9 @@ message sec_auth_init_msg
 	required bytes hmac = 16;
 	required string orig_remote_ip = 17; /* if proxy proto is in use this is
 					the original IP that initiated the session */
+	/* the token the browser login handed to the client, which claims
+	 * the identity established by that login */
+	optional string oidc_token = 18;
 }
 
 /* SEC_AUTH_CONT */
@@ -280,6 +293,44 @@ message sec_auth_reply_msg
 	optional bytes dtls_session_id = 5;
 	optional bytes sid = 6; /* cookie */
 	optional uint32 passwd_counter = 8; /* if that's a password prompt indicates the number of password asked */
+}
+
+/* SEC_OIDC_START: worker asks sec-mod to begin a browser-based login */
+message sec_oidc_start_msg
+{
+	optional string vhost = 1;
+	required string remote_ip = 2;
+	optional string strap_dh_pubkey = 3;
+}
+
+/* SEC_OIDC_START_REPLY */
+message sec_oidc_start_reply_msg
+{
+	required bool ok = 1 [default = false];
+	/* identifies the request; it travels through the browser and the
+	 * provider, so it is not a secret */
+	optional string state = 2;
+	/* the authorization request the browser is sent to */
+	optional string authorization_url = 3;
+}
+
+/* SEC_OIDC_FINISH: worker hands over the code returned by the provider */
+message sec_oidc_finish_msg
+{
+	optional string vhost = 1;
+	required string state = 2;
+	required string code = 3;
+}
+
+/* SEC_OIDC_FINISH_REPLY */
+message sec_oidc_finish_reply_msg
+{
+	required bool ok = 1 [default = false];
+	/* only one of the two is set: the token encrypted to the client's
+	 * key when it asked for an external browser, or the token itself,
+	 * for the cookie of an embedded browser */
+	optional string sso_token = 2;
+	optional string token = 3;
 }
 
 /* SEC_SIGN/DECRYPT */
@@ -320,7 +371,9 @@ message secm_session_open_msg
 message secm_session_close_msg
 {
 	required bytes sid = 1; /* cookie */
-	optional int64 uptime = 3;
+	/* field 3 (uptime) removed: session uptime is derived from the
+	 * session creation time in sec-mod, not reported by main */
+	reserved 3;
 	optional uint64 bytes_in = 4;
 	optional uint64 bytes_out = 5;
 	optional string ipv4 = 6;

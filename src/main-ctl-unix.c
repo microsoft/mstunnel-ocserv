@@ -15,7 +15,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,24 +26,25 @@
 #include <sys/socket.h>
 #include <signal.h>
 #include <sys/un.h>
-#include <main.h>
-#include <vpn.h>
+#include "main.h"
+#include "vpn.h"
 #include "gnulib/cloexec.h"
-#include <ip-lease.h>
+#include "ip-lease.h"
 
 #include <errno.h>
-#include <system.h>
-#include <main-ctl.h>
-#include <main-ban.h>
-#include <ccan/container_of/container_of.h>
+#include "common/system.h"
+#include "main-ctl.h"
+#include "main-ban.h"
+#include "ccan/container_of/container_of.h"
 
-#include <ctl.pb-c.h>
-#include <ipc.pb-c.h>
-#include <str.h>
+#include "ctl.pb-c.h"
+#include "ipc.pb-c.h"
+#include "str.h"
 
 typedef struct method_ctx {
 	main_server_st *s;
 	void *pool;
+	unsigned int indefinite; /* keep the connection open after the reply */
 } method_ctx;
 
 static void method_top(method_ctx *ctx, int cfd, uint8_t *msg,
@@ -112,7 +113,7 @@ static const ctl_method_st methods[] = {
 
 void ctl_handler_deinit(main_server_st *s)
 {
-	if (GETRCONFIG(s)->use_occtl == 0)
+	if (GETSCONFIG(s)->use_occtl == 0)
 		return;
 
 	if (s->ctl_fd >= 0) {
@@ -130,7 +131,7 @@ int ctl_handler_init(main_server_st *s)
 	struct sockaddr_un sa;
 	int sd, e;
 
-	if (GETRCONFIG(s)->use_occtl == 0 ||
+	if (GETSCONFIG(s)->use_occtl == 0 ||
 	    GETSCONFIG(s)->occtl_socket_file == NULL) {
 		mslog(s, NULL, LOG_INFO, "not using control unix socket");
 		return 0;
@@ -156,6 +157,7 @@ int ctl_handler_init(main_server_st *s)
 		      GETSCONFIG(s)->occtl_socket_file, strerror(e));
 		return -1;
 	}
+	set_cloexec_flag(sd, 1);
 
 	umask(066);
 	ret = bind(sd, (struct sockaddr *)&sa, SUN_LEN(&sa));
@@ -513,9 +515,12 @@ static void method_top(method_ctx *ctx, int cfd, uint8_t *msg,
 
 	mslog(ctx->s, NULL, LOG_DEBUG, "ctl: top");
 
-	/* we can only have a single top listener */
+	/* we can only have a single top listener; the connection of any
+	 * other one is closed after its user list */
 	if (ctx->s->top_fd == -1)
 		ctx->s->top_fd = cfd;
+	else if (ctx->s->top_fd != cfd)
+		ctx->indefinite = 0;
 
 	method_list_users(ctx, cfd, msg, msg_size);
 }
@@ -878,7 +883,9 @@ static void method_disconnect_user_id(method_ctx *ctx, int cfd, uint8_t *msg,
 	}
 }
 
-/* Invalidate all session cookies for a given username in sec-mod */
+/* Invalidate all session cookies for a given username in sec-mod. Each
+ * instance holds the sessions of the client addresses that hash to it,
+ * so every instance must be asked. */
 static int terminate_user_sessions_in_secmod(method_ctx *ctx,
 					     const char *username)
 {
@@ -922,20 +929,21 @@ static int terminate_user_sessions_in_secmod(method_ctx *ctx,
 			secm_terminate_session_reply_msg__free_unpacked(reply,
 									&pa);
 		reply = NULL;
-		if (result == 1)
-			break;
 	}
 
 	return result;
 }
 
-/* Invalidate a single session cookie by safe_id in sec-mod */
+/* Invalidate a single session cookie by safe_id in sec-mod. Returns 1 if
+ * an instance invalidated it, 0 if every instance answered that it holds
+ * no such session, and -1 if it was not found but some instance could not
+ * be asked. */
 static int terminate_session_in_secmod(method_ctx *ctx, const char *safe_id,
 				       size_t safe_id_len)
 {
 	SecmTerminateSessionMsg req = SECM_TERMINATE_SESSION_MSG__INIT;
 	SecmTerminateSessionReplyMsg *reply = NULL;
-	int ret, result = 0;
+	int ret, result = 0, unreachable = 0;
 	unsigned int i;
 
 	PROTOBUF_ALLOCATOR(pa, ctx->pool);
@@ -953,6 +961,7 @@ static int terminate_session_in_secmod(method_ctx *ctx, const char *safe_id,
 		if (ret < 0) {
 			mslog(ctx->s, NULL, LOG_ERR,
 			      "error sending terminate to sec-mod!");
+			unreachable = 1;
 			continue;
 		}
 
@@ -964,6 +973,7 @@ static int terminate_session_in_secmod(method_ctx *ctx, const char *safe_id,
 		if (ret < 0) {
 			mslog(ctx->s, NULL, LOG_ERR,
 			      "error receiving terminate reply");
+			unreachable = 1;
 			continue;
 		}
 
@@ -977,6 +987,8 @@ static int terminate_session_in_secmod(method_ctx *ctx, const char *safe_id,
 			break;
 	}
 
+	if (result == 0 && unreachable)
+		return -1;
 	return result;
 }
 
@@ -1053,18 +1065,26 @@ static void method_terminate_id(method_ctx *ctx, int cfd, uint8_t *msg,
 				     SAFE_ID_SIZE);
 			found = 1;
 			disconnect_proc(ctx->s, ctmp);
-			rep.status = 1;
 			break;
 		}
 	}
 
-	/* Invalidate session cookie for the specific connection */
+	/* Success means that no valid cookie remains for the connection:
+	 * invalidated now, or held by no sec-mod instance. The latter
+	 * includes a connection whose SID main never learned, as its sid is
+	 * still all zeros. */
 	if (found) {
-		if (terminate_session_in_secmod(ctx, safe_id,
-						SAFE_ID_SIZE - 1)) {
+		ret = terminate_session_in_secmod(ctx, safe_id,
+						  SAFE_ID_SIZE - 1);
+		if (ret > 0)
 			mslog(ctx->s, NULL, LOG_INFO,
 			      "terminated session cookie for ID %d", req->id);
-		}
+		if (ret >= 0)
+			rep.status = 1;
+		else
+			mslog(ctx->s, NULL, LOG_ERR,
+			      "disconnected ID %d but could not invalidate its session cookie",
+			      req->id);
 	}
 
 	id_req__free_unpacked(req, NULL);
@@ -1096,7 +1116,7 @@ static void method_terminate_session(method_ctx *ctx, int cfd, uint8_t *msg,
 	/* Invalidate session cookie by safe_id */
 	if (req->safe_id.data != NULL && req->safe_id.len > 0 &&
 	    terminate_session_in_secmod(ctx, (const char *)req->safe_id.data,
-					req->safe_id.len)) {
+					req->safe_id.len) > 0) {
 		mslog(ctx->s, NULL, LOG_INFO,
 		      "terminated session (session: %.6s)",
 		      (const char *)req->safe_id.data);
@@ -1124,14 +1144,15 @@ static void ctl_cmd_wacher_cb(EV_P_ ev_io *w, int revents)
 	int ret;
 	size_t length;
 	uint8_t cmd;
-	uint8_t buffer[256];
+	uint8_t buffer[CTL_MAX_REQUEST_SIZE];
 	method_ctx ctx;
 	struct ctl_watcher_st *wst =
 		container_of(w, struct ctl_watcher_st, ctl_cmd_io);
-	unsigned int i, indef = 0;
+	unsigned int i;
 
 	ctx.s = s;
 	ctx.pool = talloc_new(wst);
+	ctx.indefinite = 0;
 
 	if (ctx.pool == NULL)
 		goto fail;
@@ -1152,13 +1173,13 @@ static void ctl_cmd_wacher_cb(EV_P_ ev_io *w, int revents)
 			      (unsigned int)cmd);
 			break;
 		} else if (methods[i].cmd == cmd) {
-			indef = methods[i].indefinite;
+			ctx.indefinite = methods[i].indefinite;
 			methods[i].func(&ctx, wst->fd, buffer, length);
 			break;
 		}
 	}
 
-	if (indef) {
+	if (ctx.indefinite) {
 		talloc_free(ctx.pool);
 		return;
 	}
@@ -1212,7 +1233,7 @@ fail:
 
 void ctl_handler_set_fds(main_server_st *s, ev_io *watcher)
 {
-	if (GETRCONFIG(s)->use_occtl == 0)
+	if (GETSCONFIG(s)->use_occtl == 0)
 		return;
 
 	ev_io_set(watcher, s->ctl_fd, EV_READ);
@@ -1220,7 +1241,7 @@ void ctl_handler_set_fds(main_server_st *s, ev_io *watcher)
 
 void ctl_handler_run_pending(main_server_st *s, ev_io *watcher)
 {
-	if (GETRCONFIG(s)->use_occtl == 0)
+	if (GETSCONFIG(s)->use_occtl == 0)
 		return;
 
 	ctl_handle_commands(s);

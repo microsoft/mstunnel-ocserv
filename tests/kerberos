@@ -24,7 +24,7 @@ OCCTL="${OCCTL:-../src/occtl/occtl}"
 SERV="${SERV:-../src/ocserv}"
 srcdir=${srcdir:-.}
 PIDFILE=ocserv-pid.$$.tmp
-KRB5PIDFILE=krb5-pid.$$.tmp
+KRB5PIDFILE="$(pwd)/krb5-pid.$$.tmp"
 CLIPID=oc-pid.$$.tmp
 PATH=${PATH}:/usr/sbin
 IP=$(command -v ip)
@@ -124,7 +124,8 @@ update_config kerberos.config
 # Run ocserv
 PRELOAD_CMD=${CMDNS2}
 echo " * Starting ocserv..."
-launch_pam_server -d 3 -f -c ${CONFIG} & PID=$!
+launch_simple_pam_server -d 3 -f -c ${CONFIG}
+PID=$!
 PRELOAD_CMD=""
 
 sleep 5

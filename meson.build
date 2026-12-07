@@ -1,5 +1,5 @@
 project('ocserv', 'c',
-  version: '1.5.0',
+  version: '1.6.1',
   license: 'GPL-2.0-or-later',
   meson_version: '>= 0.53.0',
   default_options: ['c_std=c99', 'warning_level=2'],
@@ -65,7 +65,6 @@ opt_gssapi  = get_option('gssapi')
 opt_liboath = get_option('liboath')
 opt_libnl   = get_option('libnl')
 opt_maxmind = get_option('maxmind')
-opt_geoip   = get_option('geoip')
 opt_lz4     = get_option('lz4')
 opt_seccomp = get_option('seccomp')
 opt_systemd = get_option('systemd')
@@ -110,21 +109,10 @@ if not opt_pam.disabled()
     required: opt_pam)
 endif
 
-# RADIUS: try radcli first, then freeradius-client
+# RADIUS: radcli
 radcli_dep = dependency('', required: false)
-legacy_radius = false
 if not opt_radius.disabled()
-  radcli_dep = dependency('radcli', version: '>= 1.2.5', required: false)
-  if not radcli_dep.found()
-    radcli_dep = cc.find_library('freeradius-client',
-      has_headers: ['freeradius-client.h'], required: false)
-    if radcli_dep.found()
-      legacy_radius = true
-    endif
-  endif
-  if not radcli_dep.found() and opt_radius.enabled()
-    error('RADIUS support requested but neither radcli nor freeradius-client was found')
-  endif
+  radcli_dep = dependency('radcli', version: '>= 1.2.5', required: opt_radius)
 endif
 
 # Detect freeradius module directory (for test radiusd.conf generation)
@@ -164,15 +152,11 @@ if not opt_libnl.disabled()
     required: opt_libnl)
 endif
 
-# GeoIP: maxmind first, geoip as fallback
+# GeoIP: the 'geoip' option (libGeoIP) is accepted and ignored
 maxmind_dep = dependency('', required: false)
-geoip_dep   = dependency('', required: false)
 if not opt_maxmind.disabled()
   maxmind_dep = dependency('libmaxminddb', version: '>= 1.0.0',
     required: opt_maxmind)
-endif
-if not maxmind_dep.found() and not opt_geoip.disabled()
-  geoip_dep = dependency('geoip', version: '>= 1.6.0', required: opt_geoip)
 endif
 
 # readline / libedit
@@ -210,10 +194,17 @@ cjose_dep   = dependency('', required: false)
 jansson_dep = dependency('', required: false)
 oidc_enabled = false
 if not opt_oidc.disabled()
+  # the external browser hands the token back encrypted to the client's key,
+  # which needs gnutls_privkey_derive_secret(), added in GnuTLS 3.8.2
+  oidc_gnutls = gnutls_dep.version().version_compare('>= 3.8.2')
+  if opt_oidc.enabled() and not oidc_gnutls
+    error('OpenID Connect authentication needs GnuTLS 3.8.2 or later')
+  endif
   curl_dep    = dependency('libcurl',  required: opt_oidc)
   cjose_dep   = dependency('cjose',    required: opt_oidc)
   jansson_dep = dependency('jansson',  required: opt_oidc)
-  oidc_enabled = curl_dep.found() and cjose_dep.found() and jansson_dep.found()
+  oidc_enabled = oidc_gnutls and curl_dep.found() and cjose_dep.found() and \
+                 jansson_dep.found()
 endif
 
 # libwrap (TCP wrappers)
@@ -339,7 +330,6 @@ cdata.set('ENABLE_ADAPTIVE_RATE_LIMIT_SUPPORT', adaptive_rate)
 cdata.set('ENABLE_COMPRESSION',               compression_enabled)
 cdata.set('GNUTLS_BROKEN_CERTIFICATE_SET_KEY', broken_cert)
 cdata.set('HAVE_CWRAP',                       have_cwrap)
-cdata.set('HAVE_GEOIP',                       geoip_dep.found())
 cdata.set('HAVE_GSSAPI',                      gssapi_dep.found())
 cdata.set('HAVE_LIBNL',                       libnl_dep.found())
 cdata.set('HAVE_LIBOATH',                     oath_dep.found())
@@ -355,13 +345,13 @@ cdata.set('HAVE_MAXMIND',                     maxmind_dep.found())
 cdata.set('HAVE_ORIG_READLINE',               have_orig_readline)
 cdata.set('HAVE_PAM',                         pam_dep.found())
 cdata.set('HAVE_RADIUS',                      radcli_dep.found())
-cdata.set('LEGACY_RADIUS',                    legacy_radius)
 cdata.set('LINUX_NAMESPACES',                 get_option('namespaces').enabled())
 cdata.set('NETTLE_OLD_BASE64_API',            old_base64)
 cdata.set('PROC_FS_SUPPORTED',                proc_fs)
 cdata.set('SUPPORT_OIDC_AUTH',                oidc_enabled)
 cdata.set('TRY_SHA2_CRYPT',                   try_sha2_crypt)
 cdata.set('USE_SECCOMP_TRAP',                 get_option('seccomp-trap'))
+cdata.set('ASSUME_GLIBC',                     get_option('assume-glibc'))
 cdata.set('WORKER_MEMORY_LIMIT_TEST',         get_option('worker-memory-limit-test'))
 
 # These three are used in #elif (not #ifdef), so they must be 1 or undef (not empty)
@@ -387,6 +377,7 @@ endforeach
 cdata.set('INI_STOP_ON_FIRST_ERROR',  1)
 cdata.set('INI_ALLOW_MULTILINE',      1)
 cdata.set('INI_MAX_LINE',             2048)
+cdata.set('INI_MAX_SECTION',          512)
 cdata.set_quoted('INI_INLINE_COMMENT_PREFIXES', '#')
 
 # Paths / strings
@@ -421,7 +412,9 @@ common_inc = include_directories('src/common')
 
 subdir('src')
 subdir('doc')
-subdir('tests')
+if get_option('tests')
+  subdir('tests')
+endif
 
 # --------------------------------------------------------------------------
 # Dist: pre-generate files that autotools used to ship via EXTRA_DIST

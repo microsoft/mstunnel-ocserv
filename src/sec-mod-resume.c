@@ -15,7 +15,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,13 +31,13 @@
 #include <sys/ioctl.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
-#include <ccan/hash/hash.h>
+#include "ccan/hash/hash.h"
 
-#include <main.h>
-#include <sec-mod-resume.h>
-#include <common.h>
-#include <ip-util.h>
-#include <tlslib.h>
+#include "main.h"
+#include "sec-mod-resume.h"
+#include "common/common.h"
+#include "ip-util.h"
+#include "tlslib.h"
 
 int handle_resume_delete_req(sec_mod_st *sec, const SessionResumeFetchMsg *req)
 {
@@ -126,7 +126,8 @@ int handle_resume_store_req(sec_mod_st *sec,
 
 	if (req->session_id.len > GNUTLS_MAX_SESSION_ID)
 		return -1;
-	if (req->session_data.len > MAX_SESSION_DATA_SIZE)
+	if (req->session_data.len == 0 ||
+	    req->session_data.len > MAX_SESSION_DATA_SIZE)
 		return -1;
 
 	max = MAX(2 * GETRCONFIG(sec)->max_clients,

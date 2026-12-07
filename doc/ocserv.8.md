@@ -1,7 +1,7 @@
 # ocserv(8) -- OpenConnect VPN server
 
 ## SYNOPSIS
-**ocserv** \[ **-flag** \[<value>\] | **--option-name**\[\[=| \]<value>\] \]...
+**ocserv** [options] -c [config]
 
 OpenConnect VPN server (ocserv) is a VPN server compatible with the
 OpenConnect VPN client. It follows the AnyConnect VPN protocol which
@@ -148,6 +148,24 @@ of the form:
 All options that follow (until the next section header or end of file) apply
 only to that virtual host.
 
+A virtual host uses the value of the top-level configuration for every option
+it does not set. When it sets an option, its value replaces the top-level one.
+This also holds for options that can be given multiple times, such as `route`,
+`dns`, `select-group` or `server-cert`: if a virtual host section sets the
+option at all, the virtual host uses only the values listed in its section,
+and none of the top-level ones.
+
+The options `auth`, `enable-auth` and `acct` are inherited together. A virtual
+host that sets `auth` uses only the `enable-auth` and `acct` of its own section,
+so it performs no accounting unless it sets `acct`. A virtual host that does
+not set `auth` uses all three from the top-level configuration, and setting
+`enable-auth` or `acct` in it is a configuration error that prevents ocserv
+from starting.
+
+The name may be up to 253 characters long, the maximum length of a domain
+name. A longer name is rejected as a configuration error rather than shortened,
+since a shortened name would never match the domain a client requests.
+
 ## AUTHENTICATION
 Users can be authenticated in multiple ways, which are explained in the following
 paragraphs. Connected users can be managed using the _occtl_ tool.
@@ -189,8 +207,17 @@ possession of the corresponding private key.
 The certificate need also contain user identifying information,
 for example, the user ID of the client must be embedded in the certificate's
 Distinguished Name (DN), i.e., in the Common Name, or UID fields. For the
-server to read the name, the *cert-user-oid* configuration option
+server to read the user ID, the *cert-user-oid* configuration option
 must be set.
+
+When *cert-group-oid* is configured the server extracts group names from the
+client certificate's DN and presents them for selection.  If the client does
+not request a group and exactly one eligible group is present in the
+certificate — where eligible means either no *select-group* list is configured,
+or the group appears in the configured *select-group* list — the server
+automatically selects it and completes authentication without an extra round
+trip.  If zero or more than one eligible groups are found the client is
+prompted to choose.
 
 The following examples demonstrate how to use certtool from GnuTLS to
 generate such CA.
@@ -331,6 +358,26 @@ In certain setups, where a firewall may be blocking ICMP responses, setting the
 MSS of TCP connections to MTU will eliminate the "black hole" connection issues.
 See http://lartc.org/howto/lartc.cookbook.mtu-mss.html for instructions
 to enable it on a Linux system.
+
+When VPN packets travel over the TLS connection rather than over DTLS,
+TCP traffic in the tunnel is carried inside a TCP connection, which
+performs poorly on lossy paths, because both layers retransmit.
+
+With `listen-mptcp`, clients that support Multipath TCP (MPTCP) can use
+several network paths at once for the TLS connection and keep it open when
+one of them fails. This applies to the TCP channel only: once DTLS is
+established, VPN packets travel over UDP on a single path, so paths are
+only aggregated when the client stays on the TCP channel (for example with
+`udp-port` unset, or `no-udp = true` for that user). On Linux,
+`ip mptcp endpoint` and `ip mptcp limits` control which addresses and how
+many subflows each side uses.
+
+The client address that ocserv logs, shows in `occtl` and sends to RADIUS
+as Calling-Station-Id is that of the connection's first path. It stays the
+same for the whole session, also when the client adds paths, or when the
+first path fails and the session goes on over another one; a client that
+reconnects is shown with the address of the new connection's first path.
+On Linux, `ip mptcp monitor` shows the paths as clients add and close them.
 
 ## AUTHORS
 Written by Nikos Mavrogiannopoulos. Many people have contributed to it.

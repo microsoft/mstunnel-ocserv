@@ -27,17 +27,17 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #include <net/if.h>
-#include <vpn.h>
-#include <tlslib.h>
+#include "vpn.h"
+#include "tlslib.h"
 #include "ipc.pb-c.h"
-#include <common.h>
+#include "common/common.h"
 #include <sys/un.h>
 #include <sys/uio.h>
 #include <signal.h>
 #include <ev.h>
-#include <hmac.h>
+#include "common/hmac.h"
 #include "vhost.h"
-#include <namespace.h>
+#include "namespace.h"
 
 #if defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <limits.h>
@@ -304,7 +304,15 @@ typedef struct main_server_st {
 	void *main_pool; /* talloc main pool */
 	void *config_pool; /* talloc config pool */
 
+	/* authenticates the data of a worker to sec-mod */
 	const uint8_t hmac_key[HMAC_DIGEST_SIZE];
+	/* authenticates the values sec-mod hands to clients (the browser
+	 * login), which come back to it through a worker */
+	const uint8_t sso_key[HMAC_DIGEST_SIZE];
+
+	/* the base name of the sockets of the sec-mod instances, as the
+	 * workers reach them (relative to the chroot, if any) */
+	const char *secmod_socket_base;
 
 	/* used as temporary buffer (currently by forward_udp_to_owner) */
 	uint8_t msg_buffer[MAX_MSG_SIZE];
@@ -351,7 +359,7 @@ int check_multiple_users(main_server_st *s, struct proc_st *proc);
 int handle_script_exit(main_server_st *s, struct proc_st *proc, int code);
 
 void run_sec_mod(sec_mod_instance_st *sec_mod_instance,
-		 unsigned int instance_index);
+		 unsigned int sec_mod_instance_index);
 
 struct proc_st *new_proc(main_server_st *s, pid_t pid, int cmd_fd,
 			 struct sockaddr_storage *remote_addr,
@@ -365,7 +373,6 @@ struct proc_st *new_proc(main_server_st *s, pid_t pid, int cmd_fd,
 #define RPROC_QUIT (1 << 1)
 
 void remove_proc(main_server_st *s, struct proc_st *proc, unsigned int flags);
-void proc_to_zombie(main_server_st *s, struct proc_st *proc);
 
 inline static void disconnect_proc(main_server_st *s, proc_st *proc)
 {

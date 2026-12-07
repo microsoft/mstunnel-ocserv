@@ -56,6 +56,63 @@ solely because they do not work on BSD.
 
 ---
 
+## Requirements-First Workflow
+
+`doc/requirements/` is the normative description of what ocserv must do (see
+`doc/requirements/README.md` for the document map, ID scheme, and per-requirement
+format). For any change that alters observable behavior — new feature, bug fix, or
+behavior-changing refactor — work in this order:
+
+1. **Requirement first.**
+   - Find the requirement(s) covering the area you're changing (search
+     `doc/requirements/` for the relevant `REQ-*` IDs, or use the document map to
+     find the right file by process/subsystem).
+   - If your change alters what an existing requirement describes, **update that
+     requirement first**, re-applying the protocol in `contrib/ai/protocols/` that
+     generated its document so the new entry matches the rest of the file. Do not
+     leave a requirement describing the old behavior once the code changes — but do
+     not break other requirements or use-cases in the process (see below). If a
+     requirement is independently wrong and needs revising for reasons unrelated to
+     this change, do that in its own dedicated merge request instead.
+   - If no requirement covers the new behavior, add one in the appropriate document,
+     following its existing ID prefix, category tags, and per-requirement format.
+   - For bug fixes: if the bug is a violation of an existing requirement, cite its ID
+     in the commit/MR. If the bug reveals a gap in the requirements, extend or add a
+     requirement describing the *correct* behavior before fixing the code.
+2. **Tests second.** Write or update the positive and negative tests implied by the
+   requirement's **Acceptance** criteria (see "Testing New Functionality" below)
+   *before* touching implementation code. For bug fixes, confirm the new test
+   reproduces the bug and fails against the unmodified code.
+3. **Code last.** Implement the change so the new/updated tests pass, and so the
+   code, the requirement, and `doc/ocserv.8.md`/`doc/sample.config` (where
+   applicable) all agree.
+
+Do not jump straight to step 3 — a code change with no corresponding requirement
+update is incomplete, even if it builds and passes existing tests.
+
+### Do not break existing requirements or use-cases
+
+Before submitting a merge request, check that the change does not silently
+invalidate requirements or use-cases other than the one you set out to change:
+
+- Search `doc/requirements/` for `REQ-*`/`AC-*`/`OC-*` entries citing the files,
+  functions, or config options you touched, and confirm each still holds. If one no
+  longer holds, either your change is wrong, or that requirement was wrong to begin
+  with (mark it `REVIEW` if unsure which) — never leave code and a `DERIVED`
+  requirement contradicting each other.
+- A requirement that's wrong for reasons unrelated to your change belongs in its own
+  dedicated merge request — with rationale and evidence it doesn't break other
+  use-cases — not bundled into this one.
+- Run the full local test suite (in a VM as described under "Running the Test Suite in
+  a VM" below; avoid `nijna -C build test` as it needs root permissions), not just the test
+  for the area you changed — requirements frequently span files (e.g. config scope/
+  inheritance, IPC message contracts) and a regression often shows up as a failure
+  in a test you didn't expect to touch.
+- If your change affects config scope, inheritance, or vhost behavior, also run
+  `tests/check-config-scope.py` (see `doc/requirements/internal/config.md`).
+
+---
+
 ## Build System
 
 The project uses **meson**.
@@ -83,6 +140,7 @@ meson test -C build test-pass
 | `-Dseccomp=disabled` | auto | seccomp worker isolation |
 | `-Dwith-werror=true` | false | Treat warnings as errors |
 | `-Db_coverage=true` | false | Enable gcov coverage |
+| `-Dtests=false` | true | Skip building the `tests/` subdirectory entirely (useful for cross-builds/packaging where tests are never run) |
 
 ```bash
 # Minimal build for fast iteration
@@ -137,19 +195,68 @@ VERBOSE=1                    # Enable verbose server output
 COVERAGE=1                   # Disable worker isolation for coverage
 ISOLATE_WORKERS=false        # Disable seccomp (needed for ASAN/coverage)
 DISABLE_ASAN_BROKEN_TESTS=1  # Skip ldpreload-based tests (incompatible with ASAN)
+OCSERV_TEST_REQUIRE_MPTCP=1  # Fail test-listen-mptcp, not skip it, without MPTCP
 ```
 
 ### Test Structure
 
 - `tests/` — Shell test scripts and supporting files
 - `tests/data/` — Config templates with placeholders (`@USERNAME@`, `@PORT@`, `@SRCDIR@`)
-  substituted by `update_config()` in `tests/common.sh`
+  substituted by `update_config()` in `tests/common.sh`; per-user/per-group config
+  directories under `tests/data/` are materialized with `update_config_dir()`; RADIUS tests
+  get a private raddb directory with `update_raddb()`
+- `tests/random-vpnnet.sh` — Generates random VPN networks (`@VPNNET@`, `@VPNNET_BASE@`,
+  `@VPNNET_ADDR@`, `@VPNNET6@`, …); `alloc_vpnnet4 NAME` / `alloc_vpnnet6 NAME` allocate
+  more (`@NAME@`, `@NAME_BASE@`, `@NAME_ADDR@`). Tests using `ns.sh` source `random-net.sh`
+  (and `random-net2.sh`) instead. Addresses configured on an interface MUST come from
+  these; routes, DNS and other data-only addresses MUST use documentation ranges
+  (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32). Enforced by
+  `tests/check-test-addresses.py` (**REQ-GEN-TEST-010**)
 - `tests/certs/` — Test certificates and keys
 - `tests/common.sh` — Shared utilities (requires the `openconnect` client)
 - `tests/*.c` — Unit tests for specific components
 
 New functionality requires both **positive** and **negative** test cases.
 Register new tests in `tests/meson.build`.
+
+### Running the Test Suite in a VM
+
+Most tests need root, network namespaces and `/dev/net/tun`. Without root on
+the host, they skip or fail. `contrib/run-test-suite-vng.sh` runs `meson setup`,
+`ninja` and `meson test` in a virtme-ng (vng) guest instead, where they run as
+root without touching the host (requirements: `doc/requirements/contrib/run-test-suite.md`).
+
+As an agent, run it in rootfs mode with `--no-install`:
+
+```bash
+# Full suite
+contrib/run-test-suite-vng.sh --no-install
+
+# Specific tests (comma-separated, or repeat --tests)
+contrib/run-test-suite-vng.sh --no-install --tests test-pass,kerberos
+
+# Server output in the logs
+VERBOSE=1 contrib/run-test-suite-vng.sh --no-install --tests kerberos
+```
+
+- The guest boots the Fedora rootfs in `~/tmp/vng-roots/default/` and the kernel
+  installed in it. It sees no host files except that rootfs, the source tree
+  (read-only) and the log directory, and needs only QEMU and `/dev/kvm`.
+- Always pass `--no-install`. Building or completing the rootfs runs `sudo dnf`,
+  which an agent cannot do. If the script reports that the rootfs is missing
+  or lacks packages, stop and ask the user to run
+  `contrib/run-test-suite-vng.sh --build-root`. Do not try to work around it.
+- Do not use `--host-root`. It shares the host's root filesystem and is meant
+  for the user's own shell.
+- Results are in `vng-logs/meson-logs/testlog.txt`; the krb5 daemon logs from
+  `tests/kerberos` are copied next to it. The script's exit status is the test
+  suite's.
+- `VERBOSE`, `COVERAGE`, `ISOLATE_WORKERS`, `DISABLE_ASAN_BROKEN_TESTS` and
+  `OCSERV_TEST_REQUIRE_MPTCP` are forwarded to the tests. Other variables are not.
+- A full run takes several minutes; run it in the background and wait for it to
+  finish rather than polling.
+- After changing `contrib/run-test-suite-vng.sh` itself, run
+  `contrib/test-run-test-suite-vng.sh` (no VM, no root).
 
 ---
 
@@ -250,16 +357,18 @@ Do not edit the generated `*.pb-c.c` / `*.pb-c.h` files by hand.
 
 ### Canonical Technology Choices
 
-One tool for each job. These decisions are not open for per-feature debate — departing
-from any of them requires a design-discussion issue and explicit maintainer approval.
+One tool for each job. These decisions are requirements, not preferences — the
+normative form with acceptance criteria is in
+`doc/requirements/internal/general.md`. Departing from any of them requires a
+design-discussion issue and explicit maintainer approval.
 
-| Concern | Tool | Rule |
-|---------|------|------|
-| Memory management | talloc | Use `talloc_zero`, `talloc_strdup`, `talloc_array`, etc. everywhere. **Exception:** use `gnutls_malloc()` / `gnutls_free()` only for memory whose lifetime GnuTLS owns — never mix the two for the same allocation. Check every return before use. Error paths: `goto cleanup` with a single freeing label. |
-| Cryptography | GnuTLS / nettle | No OpenSSL. Call GnuTLS through `src/tlslib.c` wrappers — not directly from worker or main code. |
-| IPC serialization | protobuf-c | All cross-process messages are defined in `src/ipc.proto` and `src/ctl.proto`. Regenerate C bindings with `protoc-c` after any `.proto` edit; never hand-edit generated files. |
-| Configuration parsing | inih (INI) | Flat `key = value` pairs; bracketed sub-sections for per-module options (`auth = pam[...]`). No new structured sub-formats (no JSON, YAML, or additional config files for things expressible as key=value). |
-| Utility constructs | CCAN (`src/ccan/`) | Check here before writing a new helper or adding a dependency. CCAN provides hash tables, linked lists, string utilities, and more as copy-in modules with no extra build overhead. To bring in a new CCAN module, copy it from https://github.com/rustyrussell/ccan into `src/ccan/` and add it to the build. |
+| Concern | Tool | Requirement |
+|---------|------|-------------|
+| Memory management | talloc | Use `talloc_zero`, `talloc_strdup`, `talloc_array`, etc. everywhere. Exception: `gnutls_malloc()`/`gnutls_free()` only for GnuTLS-owned memory — never mix the two for the same allocation. Error paths: `goto cleanup` with a single freeing label. See **REQ-GEN-TECH-001**. |
+| Cryptography | GnuTLS / nettle | No OpenSSL. Call GnuTLS through `src/tlslib.c` wrappers — not directly from worker or main code. See **REQ-GEN-TECH-002**. |
+| IPC serialization | protobuf-c | All cross-process messages are defined in `src/ipc.proto` and `src/ctl.proto`. Regenerate C bindings with `protoc-c` after any `.proto` edit; never hand-edit generated files. See **REQ-GEN-TECH-003**. |
+| Configuration parsing | inih (INI) | Flat `key = value` pairs; bracketed sub-sections for per-module options (`auth = pam[...]`). No new structured sub-formats (no JSON, YAML, or additional config files for things expressible as key=value). See **REQ-GEN-TECH-004**. |
+| New external dependency | requires approval | Check `src/ccan/` first; consider a trivial inline implementation; if neither suffices, open a design-discussion issue before adding. See **REQ-GEN-TECH-005**. |
 
 ### Design Principles
 
@@ -269,15 +378,11 @@ cross-module state, callbacks, and "utility" files are a design smell — if you
 requires them, reconsider the module boundary first. When complexity must be hidden,
 hide it inside a module with a clean header interface; do not scatter it.
 
-**Resist dependency growth.** Before adding anything external: (1) check `src/ccan/`
-first — it likely has what you need; (2) consider a trivial inline implementation over
-a new dependency; (3) if a new external library is truly necessary, open a design
-discussion issue. Every dependency is a build, packaging, and security-audit cost paid
-forever.
+**Resist dependency growth.** See **REQ-GEN-TECH-005** for the normative rule.
+In short: check `src/ccan/` first, then consider a trivial inline implementation;
+only then open a design-discussion issue for a new external library.
 
-**Configuration stays in INI.** Do not introduce embedded structured formats for things
-expressible as flat key=value pairs. Complexity in configuration is a cost paid by every
-administrator forever.
+**Configuration stays in INI.** See **REQ-GEN-TECH-004** for the normative rule.
 
 **Explicit over implicit.** No auto-discovery, no runtime plugin loading, no silent
 defaults that change behavior. Every configurable behavior must be expressible in
@@ -285,52 +390,44 @@ defaults that change behavior. Every configurable behavior must be expressible i
 
 ### Code Style
 
-- C99 standard
-- Linux kernel coding style: tabs, 8-space tab width, 80-column limit
-- Format check: `clang-format --dry-run -Werror <file>` (run on all files under `src/` and `tests/`)
+See **REQ-GEN-STYLE-001** through **REQ-GEN-STYLE-006** for the normative
+rules. In brief:
+
+- C99 standard; Linux kernel coding style (tabs, 8-space tab width, 80-column limit)
+- `clang-format --dry-run -Werror` must pass on all files under `src/` and `tests/`
 - Header guards: `#ifndef FILENAME_H` / `#define FILENAME_H` / `#endif /* FILENAME_H */`
-- **Comments:** Prefer self-documenting code — meaningful names and short functions
-  that do one thing. Add a comment only when the *why* is non-obvious: a hidden
-  constraint, a protocol expectation, or a workaround. Do not comment what the
-  code does; well-named identifiers already do that.
-
-### Preprocessor Conditionals
-
-Deeply nested or long `#ifdef` chains obscure the actual code flow and make review
-difficult. The rules:
-
-- **`#ifdef` in a function body**: one level of nesting maximum, at most 5 lines per
-  branch. If the block is longer, extract it into a separately-defined function.
-- **Stub pattern for optional features**: define a no-op (or error-returning) stub in
-  the header for the disabled case, so call sites need no `#ifdef` at all:
-  ```c
-  #ifdef HAVE_SECCOMP
-  int worker_apply_seccomp_filter(worker_st *ws);
-  #else
-  static inline int worker_apply_seccomp_filter(worker_st *ws) { return 0; }
-  #endif
-  ```
-- **Significant feature code** (more than one function) belongs in its own `.c` file
-  included or excluded by the build system — not behind inline conditionals.
-  The existing `src/auth/` and `src/acct/` structure is the model to follow.
-- Always annotate `#endif` with the condition it closes: `#endif /* HAVE_SECCOMP */`.
+- `#ifdef` in function bodies: ≤ 1 nesting level, ≤ 5 lines per branch; optional
+  features use the stub pattern; `#endif` always annotated
+- Struct tags and typedefs end in `_st`; legacy `_ctx` names are tolerated, but
+  `_ctx_st` must never be used
+- Enum typedefs (and their tags, if any) are named `<name>_t`
+- Every piece of knowledge has a single, authoritative implementation: protocol
+  and IPC encoding/decoding, untrusted-input parsing/validation, and auth checks
+  are never re-implemented, at any size — call, generalize, or share the existing
+  code
+- In new or modified code, parenthesize sub-expressions that use a different
+  operator than the one applied to them (`(a > (b / 2)) ? b : (a * 2)`); do not
+  reformat untouched code for this
+- **Comments:** Prefer self-documenting code. Add a comment only when the *why* is
+  non-obvious: a hidden constraint, a protocol expectation, or a workaround. Do not
+  comment what the code does; well-named identifiers already do that.
 
 ### Testing New Functionality
 
-Every new feature or bug fix is incomplete without tests:
+See **REQ-GEN-TEST-001** and **REQ-GEN-TEST-002** (`doc/requirements/internal/testing.md`)
+for the normative rules. In brief:
 
-- Write a **positive test** (correct behavior when the feature is exercised) and a
-  **negative test** (correct rejection of bad input or error conditions).
-- For security-relevant code (auth, cookies, IPC validation) the negative test is the
-  more important of the two — write it first.
-- For **bug fixes**, write the test that reproduces the bug and confirm it fails *before*
-  applying the fix. A test written after the fix cannot prove it is meaningful.
-- **Tests must be self-diagnosing.** A failure must be explainable from the test output
-  alone — no silent exit-code-only failures that require local reproduction to understand.
-  Shell tests must print what they were testing and why it failed (e.g. `echo "FAIL: expected
-  X, got Y"`). C unit tests must print the failing condition and relevant values before
-  returning non-zero. Reviewers will reject tests whose failures are opaque.
+- Write a **positive test** and a **negative test** for every feature or fix.
+- For security-relevant code (auth, cookies, IPC validation) write the negative test first.
+- For **bug fixes**, confirm the reproducing test fails before applying the fix.
+- Tests must be **self-diagnosing** — failure explainable from output alone; shell tests
+  print `"FAIL: expected X, got Y"`; C unit tests print the failing condition and values.
 - Register all new tests in `tests/meson.build`.
+- A unit test that reaches past a module's header (private structs, static
+  functions) MUST depend only on symbols the module exposes for that purpose —
+  never on a duplicated, guessed, or hand-imitated copy of its internals. If a
+  refactor that preserves the module's documented behavior would break the
+  test, the test is coupled to the wrong thing.
 
 ### Adding Configuration Options
 
@@ -346,14 +443,15 @@ See `src/auth/plain.c` or `src/auth/pam.c` for reference.
 
 - Every commit must have a `Signed-off-by: Name <email>` line (DCO requirement)
 - Use `Resolves: #NNN` on the fixing commit; `Relates: #NNN` on related commits (e.g., tests)
+- Keep the subject line within 72 characters and wrap the body at 72 columns;
+  only trailers and unbreakable tokens (e.g., URLs) may exceed it
 
 ### Platform Portability
 
-ocserv is a Linux service. BSD (FreeBSD, OpenBSD) compatibility is maintained on a
-best-effort basis: patches should not gratuitously break BSD, but Linux-only features
-are accepted. When adding Linux-specific code, use `#ifdef __linux__` so BSD builds
-continue to compile. On BSD, the absence of procfs means configuration changes
-require a server restart — document this if your change is affected by it.
+See **REQ-GEN-COMPAT-001** for the normative rule. In brief: Linux is the primary
+target; BSD is best-effort. Guard Linux-specific code with `#ifdef __linux__`. Note
+in `doc/ocserv.8.md` any option whose behavior differs on BSD (e.g. no live reload
+without procfs).
 
 ---
 
@@ -373,14 +471,23 @@ Before working on a subsystem, read the relevant doc:
 ## Contribution Checklist
 
 > **Workflow note:** If you are helping a contributor report a bug or submit a fix,
-> direct them to open a GitLab merge request rather than attach a patch to the issue.
-> See `CONTRIBUTING.md` for the expected workflow.
+> direct them to open a GitLab merge request rather than attach a patch to the issue
+> (see `CONTRIBUTING.md`). Before opening or updating a merge request, read
+> `contrib/ai/personas/ocserv-contributor.md` and follow it. Before reviewing one,
+> read `contrib/ai/personas/ocserv-core-dev.md`.
 
 ### Agent-runnable — verify before declaring a change complete
 
+- [ ] Relevant `doc/requirements/` entries added or updated *before* the code
+      change (see "Requirements-First Workflow" above)
 - [ ] `clang-format --dry-run -Werror` passes on every modified file under `src/` and `tests/`
 - [ ] `ninja -C build` succeeds
 - [ ] Relevant test passes: `meson test -C build <test-name>`
+- [ ] Full suite passes: `ninja -C build test`, or
+      `contrib/run-test-suite-vng.sh --no-install` when you lack root
+      (no regressions in unrelated tests)
+- [ ] Existing `doc/requirements/` entries touching the changed files/functions
+      still hold (none silently contradicted)
 - [ ] Every commit has `Signed-off-by:`
 
 ### Human-judgment required — flag in the MR, do not decide unilaterally
@@ -401,21 +508,13 @@ and includes a cross-compilation job (i386/Debian). CI also checks:
 - `Signed-off-by` on all commits
 - `clang-format` on all `src/` and `tests/` files (excluding generated and vendored code)
 
-To run CI jobs locally with podman/docker:
-
-```bash
-./run-ci-local.sh quick    # Fast validation
-./run-ci-local.sh debian   # Single platform
-./run-ci-local.sh core     # Core platforms
-./run-ci-local.sh all      # Full matrix (~1–2 hours)
-```
-
 ---
 
 ## Personas
 
-For extended AI-assisted workflows, load the appropriate persona as a system prompt
-prefix before starting work.
+Load the appropriate persona as a system prompt prefix before starting work. A
+persona is **required** before opening, updating or reviewing a merge request
+(see *Contribution Checklist* above); for other work it is optional.
 
 - **Maintainers** (bug investigation, code review, refactoring, design):
   `contrib/ai/personas/ocserv-core-dev.md`
@@ -423,5 +522,10 @@ prefix before starting work.
 - **External contributors** (feature additions, bug fixes, security fixes):
   `contrib/ai/personas/ocserv-contributor.md`
 
-Both personas embed project-specific protocols for anti-hallucination, memory safety,
-security vulnerability taxonomy, and self-verification.
+- **Security audits** (vulnerability discovery, threat modeling, secure design
+  review):
+  `contrib/ai/personas/ocserv-security-auditor.md`
+
+These personas embed project-specific protocols for anti-hallucination, memory safety,
+security vulnerability taxonomy, exhaustive path tracing, stack lifetime hazards, and
+self-verification.

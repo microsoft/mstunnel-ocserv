@@ -1,0 +1,9 @@
+dpd = 880
+mobile-dpd = 880
+keepalive = 14400
+max-same-clients = 1
+dns = 192.0.2.8
+hostname = xxxx
+split-dns = example5.com
+split-dns = example6.com
+tunnel-all-dns = true

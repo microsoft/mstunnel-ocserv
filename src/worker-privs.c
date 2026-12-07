@@ -17,8 +17,8 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
-#include <worker.h>
+#include "config.h"
+#include "worker.h"
 
 #ifdef HAVE_LIBSECCOMP
 
@@ -40,14 +40,24 @@
 
 #ifdef USE_SECCOMP_TRAP
 #define _SECCOMP_ERR SCMP_ACT_TRAP
+#ifdef ASSUME_GLIBC
 #include <execinfo.h>
-#include <signal.h>
+#endif /* ASSUME_GLIBC */
+
 void sigsys_action(int sig, siginfo_t *info, void *ucontext)
 {
+	(void)sig;
+	(void)ucontext;
+
+#ifdef ASSUME_GLIBC
 	char *call_addr = *backtrace_symbols(&info->si_call_addr, 1);
 
 	oc_syslog(LOG_ERR, "Function %s called disabled syscall %d", call_addr,
 		  info->si_syscall);
+#else
+	oc_syslog(LOG_ERR, "seccomp trap: syscall %d at %p", info->si_syscall,
+		  info->si_call_addr);
+#endif /* ASSUME_GLIBC */
 	exit(EXIT_FAILURE);
 }
 
@@ -135,9 +145,12 @@ int disable_system_calls(struct worker_st *ws)
 	ADD_SYSCALL(setitimer, 0);
 	ADD_SYSCALL(getpid, 0);
 
-	/* memory allocation - both are used by different platforms */
+	/* memory allocations used by different platforms */
 	ADD_SYSCALL(brk, 0);
 	ADD_SYSCALL(mmap, 0);
+	ADD_SYSCALL(munmap, 0);
+	ADD_SYSCALL(mremap, 0);
+	ADD_SYSCALL(madvise, 0);
 
 #if defined(SYS_getrandom) || defined(__NR_getrandom)
 	ADD_SYSCALL(getrandom, 0); /* used by gnutls 3.5.x */
@@ -200,6 +213,14 @@ int disable_system_calls(struct worker_st *ws)
 	ADD_SYSCALL(newfstatat, 0);
 #endif
 	ADD_SYSCALL(lseek, 0);
+#if (defined(SYS__llseek) || defined(__NR__llseek)) && \
+	(SIZEOF_UNSIGNED_LONG == 4)
+	/* On 32-bit systems, glibc seeks with _llseek, as the offset of
+	 * lseek is a 32-bit long. glibc 2.36's dprintf() writes nothing when
+	 * that seek fails, so syslog() lost the stderr copy of every log line
+	 * (LOG_PERROR). It permits no operation that lseek does not. */
+	ADD_SYSCALL(_llseek, 0);
+#endif /* _llseek on 32-bit systems */
 
 	ADD_SYSCALL(getsockopt, 0);
 	ADD_SYSCALL(setsockopt, 0);
