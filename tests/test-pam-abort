@@ -35,8 +35,8 @@
 #   cleanly before pam_end() and the server survives.
 #
 # Trigger (PAM_S_WAIT_FOR_PASS):
-#   curl sends POST /auth with only "username=testuser" (no password
-#   field).  The worker parses the username, sends SEC_AUTH_INIT to
+#   oc-client.py sends POST /auth with only "username=testuser" (no
+#   password field).  The worker parses the username, sends SEC_AUTH_INIT to
 #   sec-mod which starts the PAM coroutine; the coroutine calls the
 #   conversation function and suspends.  The worker then fails to
 #   extract a password from the POST body, returns 401, and exits.
@@ -55,6 +55,8 @@ NO_NEED_ROOT=1
 
 . "$(dirname "$0")"/common.sh
 
+require_oc_client
+
 eval "${GETPORT}"
 
 echo "Testing PAM cleanup when client aborts during conversation (issue #657)..."
@@ -62,7 +64,8 @@ echo "Testing PAM cleanup when client aborts during conversation (issue #657)...
 export TEST_PAMDIR=data/pam
 update_config test-pam-abort.config
 
-launch_sr_pam_server -d 1 -f -c ${CONFIG} & PID=$!
+launch_simple_sr_pam_server -d 1 -f -c ${CONFIG}
+PID=$!
 wait_server $PID
 
 echo ""
@@ -72,10 +75,11 @@ echo "Sending username-only POST to trigger PAM_S_WAIT_FOR_PASS..."
 # Worker sends SEC_AUTH_INIT → PAM coroutine starts, calls conv(), suspends.
 # Worker fails to extract password from body → 401 → exits.
 # The pre-auth entry remains in sec-mod (in_use=0, expires in 15 s).
-LD_PRELOAD=libsocket_wrapper.so curl -sk \
-	--max-time 10 \
-	--data 'username=testuser' \
-	"https://$ADDRESS:$PORT/auth" >/dev/null 2>&1 || true
+# The rejection shows the request reached the worker, so that the check
+# below is not passed by a server that never saw it.
+oc_run --client none form --field username=testuser ||
+	oc_fail "Username-only POST got no answer"
+oc_expect 'Status: 401' "Username-only POST was not rejected"
 
 # exptime ≈ now + 15 s; maintenance fires every 3 s → cleanup within 18 s.
 echo ""

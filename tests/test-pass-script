@@ -26,6 +26,9 @@ OPIDFILE2=pass-script2.$$.tmp
 PARAMSFILE=pass-script.params.$$.tmp
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
+# connect-script checks the routes and DNS servers derived from it
+export VPNNET_BASE
 
 eval "${GETPORT}"
 
@@ -63,7 +66,8 @@ fi
 echo " * Testing local backend with username-password... "
 
 update_config test-pass-script.config
-launch_server -d 1 -f -c "${CONFIG}" & PID=$!
+launch_simple_server -d 1 -f -c "${CONFIG}"
+PID=$!
 wait_server $PID
 
 echo " * Connecting to obtain cookie with wrong username... "

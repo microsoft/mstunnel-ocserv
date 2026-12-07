@@ -16,12 +16,12 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <sys/resource.h>
 #include <locale.h>
 
-#include <system.h>
+#include "common/system.h"
 #include "setproctitle.h"
 #ifdef HAVE_LIBWRAP
 #include <tcpd.h>
@@ -30,11 +30,11 @@
 #ifdef HAVE_LIBSYSTEMD
 #include <systemd/sd-daemon.h>
 #endif
-#include <main.h>
-#include <worker.h>
-#include <base64-helper.h>
-#include <snapshot.h>
-#include <isolate.h>
+#include "main.h"
+#include "worker.h"
+#include "common/base64-helper.h"
+#include "common/snapshot.h"
+#include "isolate.h"
 
 #ifdef HAVE_GSSAPI
 #include <libtasn1.h>
@@ -46,7 +46,6 @@ asn1_node _kkdcp_pkix1_asn;
 extern struct snapshot_t *config_snapshot;
 
 sigset_t sig_default_set;
-static unsigned int allow_broken_clients;
 
 static int set_ws_from_env(worker_st *ws);
 
@@ -59,7 +58,6 @@ int main(int argc, char *argv[])
 	void *main_pool, *config_pool;
 	main_server_st *s;
 	worker_st *ws;
-	char *str;
 
 #ifdef DEBUG_LEAKS
 	talloc_enable_leak_report_full();
@@ -128,10 +126,6 @@ int main(int argc, char *argv[])
 	}
 
 	restore_secmod_socket_file_name(ws->secmod_addr.sun_path);
-
-	str = getenv("OCSERV_ALLOW_BROKEN_CLIENTS");
-	if (str && str[0] == '1' && str[1] == 0)
-		allow_broken_clients = 1;
 
 	sigemptyset(&sig_default_set);
 
@@ -293,6 +287,11 @@ static int set_ws_from_env(worker_st *ws)
 
 	ws->secmod_addr_len = msg->secmod_addr.len;
 	memcpy(&ws->secmod_addr, msg->secmod_addr.data, msg->secmod_addr.len);
+
+	ws->secmod_socket_base = talloc_strdup(ws, msg->secmod_socket_base);
+	if (ws->secmod_socket_base == NULL)
+		goto cleanup;
+	ws->secmod_count = msg->secmod_count;
 
 	ws->cmd_fd = msg->cmd_fd;
 	ws->conn_fd = msg->conn_fd;

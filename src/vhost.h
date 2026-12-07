@@ -22,9 +22,14 @@
 #define OC_VHOST_H
 
 /* Virtual host entries; common between main and sec-mod */
-#include <config.h>
+#include "config.h"
 #include "tlslib.h"
-#include <cfg.pb-c.h>
+#include "cfg.pb-c.h"
+
+/* Longest accepted [vhost:NAME] name, excluding the NUL terminator. A vhost
+ * name is matched against the hostname a client sends in SNI, so the DNS
+ * maximum is the useful bound. */
+#define MAX_VHOST_NAME_LEN 253
 
 #define MAX_PIN_SIZE GNUTLS_PKCS11_MAX_PIN_LEN
 typedef struct pin_st {
@@ -69,7 +74,7 @@ typedef struct vhost_cfg_st {
 	size_t auth_size;
 	char **eauth;
 	size_t eauth_size;
-	/* set after cfg_copy_from_default() populates this vhost from default */
+	/* set after this vhost is populated from the default vhost */
 	unsigned int cfg_inherited;
 #ifdef HAVE_GSSAPI
 	char **urlfw;

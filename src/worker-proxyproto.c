@@ -17,7 +17,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -25,7 +25,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#include <worker.h>
+#include "worker.h"
 
 /* This file implements the Proxy Protocol v2, as described in:
  * http://www.haproxy.org/download/1.6/doc/proxy-protocol.txt
@@ -37,15 +37,6 @@
 #define PROXY_HEADER_V2 "\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A"
 #define PROXY_HEADER_V2_SIZE (sizeof(PROXY_HEADER_V2) - 1)
 
-#define AVAIL_HEADER_SIZE(hsize, want)                                       \
-	{                                                                    \
-		if (hsize < want) {                                          \
-			oclog(ws, LOG_ERR, "proxy-hdr: invalid TLV header"); \
-			return;                                              \
-		}                                                            \
-		hsize -= want;                                               \
-	}
-
 typedef struct proxy_hdr_v2 {
 	uint8_t sig[PROXY_HEADER_V2_SIZE];
 	uint8_t ver_cmd;
@@ -53,118 +44,6 @@ typedef struct proxy_hdr_v2 {
 	uint16_t len;
 	uint8_t data[520];
 } _ATTR_PACKED proxy_hdr_v2;
-
-#define PP2_TYPE_SSL 0x20
-#define PP2_TYPE_SSL_CN 0x22
-
-#define PP2_CLIENT_SSL 0x01
-#define PP2_CLIENT_CERT_CONN 0x02
-#define PP2_CLIENT_CERT_SESS 0x04
-
-typedef struct pp2_tlv {
-	uint8_t type;
-	uint16_t length;
-} _ATTR_PACKED pp2_tlv;
-
-typedef struct pp2_tlv_ssl {
-	uint8_t client;
-	uint32_t verify;
-} _ATTR_PACKED pp2_tlv_ssl;
-
-static void parse_ssl_tlvs(struct worker_st *ws, uint8_t *data,
-			   size_t data_size)
-{
-	pp2_tlv tlv;
-
-	while (data_size > 0) {
-		AVAIL_HEADER_SIZE(data_size, sizeof(pp2_tlv));
-		memcpy(&tlv, data, sizeof(pp2_tlv));
-
-		/* TLV length is in network (big-endian) byte order */
-		tlv.length = ntohs(tlv.length);
-
-		data += sizeof(pp2_tlv);
-
-		oclog(ws, LOG_INFO, "proxy-hdr: TLV type %x",
-		      (unsigned int)tlv.type);
-		if (tlv.type == PP2_TYPE_SSL) {
-			pp2_tlv_ssl tssl;
-			uint16_t orig_len = tlv.length;
-
-			if (tlv.length < sizeof(pp2_tlv_ssl)) {
-				oclog(ws, LOG_ERR,
-				      "proxy-hdr: TLV SSL header size is invalid");
-				AVAIL_HEADER_SIZE(data_size, orig_len);
-				data += orig_len;
-				continue;
-			}
-			AVAIL_HEADER_SIZE(data_size, orig_len);
-
-			memcpy(&tssl, data, sizeof(pp2_tlv_ssl));
-
-			if ((tssl.client & PP2_CLIENT_SSL) &&
-			    (tssl.client & PP2_CLIENT_CERT_SESS) &&
-			    (tssl.verify == 0)) {
-				oclog(ws, LOG_INFO,
-				      "proxy-hdr: user has presented valid certificate");
-				ws->cert_auth_ok = 1;
-			}
-
-			/* Per spec §2.2.6, PP2_TYPE_SSL_CN is a sub-TLV
-			 * inside the SSL body, not a separate top-level TLV.
-			 * Scan the bytes after the fixed pp2_tlv_ssl header. */
-			if (ws->cert_auth_ok &&
-			    orig_len > sizeof(pp2_tlv_ssl)) {
-				uint8_t *sub = data + sizeof(pp2_tlv_ssl);
-				uint16_t sub_left =
-					orig_len - sizeof(pp2_tlv_ssl);
-
-				while (sub_left >= sizeof(pp2_tlv)) {
-					pp2_tlv stlv;
-					memcpy(&stlv, sub, sizeof(pp2_tlv));
-					stlv.length = ntohs(stlv.length);
-					sub += sizeof(pp2_tlv);
-					sub_left -= sizeof(pp2_tlv);
-
-					if (stlv.length > sub_left)
-						break;
-
-					if (stlv.type == PP2_TYPE_SSL_CN) {
-						if (stlv.length <=
-						    sizeof(ws->cert_username) -
-							    1) {
-							memcpy(ws->cert_username,
-							       sub,
-							       stlv.length);
-							ws->cert_username
-								[stlv.length] =
-								0;
-							oclog(ws, LOG_INFO,
-							      "proxy-hdr: user's name is '%s'",
-							      ws->cert_username);
-						} else {
-							oclog(ws, LOG_ERR,
-							      "proxy-hdr: TLV SSL CN too long");
-						}
-						break;
-					}
-					sub += stlv.length;
-					sub_left -= stlv.length;
-				}
-			}
-			data += orig_len;
-		} else {
-			if (tlv.length == 0) {
-				oclog(ws, LOG_ERR,
-				      "proxy-hdr: zero-length TLV type %x, aborting",
-				      (unsigned int)tlv.type);
-				return;
-			}
-			AVAIL_HEADER_SIZE(data_size, tlv.length);
-			data += tlv.length;
-		}
-	}
-}
 
 /* A null-terminated string of the form:
  * TCP4 192.168.0.1 192.168.0.11 56324 443
@@ -453,9 +332,6 @@ int parse_proxy_proto_header(struct worker_st *ws, int fd)
 		memcpy(&sa->sin_addr, p + 4, 4);
 		memcpy(&sa->sin_port, p + 10, 2);
 		ws->our_addr_len = sizeof(struct sockaddr_in);
-
-		p += 12;
-		data_size -= 12;
 	} else if (family == 0x02) { /* AF_INET6 */
 		struct sockaddr_in6 *sa = (void *)&ws->remote_addr;
 
@@ -478,14 +354,6 @@ int parse_proxy_proto_header(struct worker_st *ws, int fd)
 		memcpy(&sa->sin6_addr, p + 16, 16);
 		memcpy(&sa->sin6_port, p + 34, 2);
 		ws->our_addr_len = sizeof(struct sockaddr_in6);
-
-		p += 36;
-		data_size -= 36;
-	}
-
-	/* Find CN if needed */
-	if (ws->conn_type == SOCK_TYPE_UNIX && data_size > 0) {
-		parse_ssl_tlvs(ws, p, data_size);
 	}
 
 	return 0;

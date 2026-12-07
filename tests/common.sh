@@ -5,8 +5,6 @@
 #
 # This file is part of ocserv.
 #
-# The launch_server() function was contributed by Cedric Arbogast.
-#
 # This file is free software; you can redistribute it and/or modify it
 # under the terms of the GNU General Public License as published by
 # the Free Software Foundation; either version 2 of the License, or
@@ -24,6 +22,10 @@
 builddir=${builddir:-.}
 
 OPENCONNECT=${OPENCONNECT:-$(command -v openconnect)}
+
+# Tests run in parallel from the same directory; give each run its own
+# file for the default route that scripts/vpnc-script saves and restores.
+export DEFAULT_ROUTE_FILE="./defaultroute.$(basename "$0").$$"
 
 if test -z "${OPENCONNECT}" || ! test -x ${OPENCONNECT};then
 	echo "You need openconnect to run this test"
@@ -65,8 +67,12 @@ if test "${NEED_SOCKET_WRAPPER}" = 1 || test "${NO_NEED_ROOT}" = 1;then
 	fi
 fi
 
-update_config() {
-	file=$1
+# value_of NAME: prints the value of the variable called NAME
+value_of() {
+	eval "printf '%s' \"\${$1}\""
+}
+
+_subst_placeholders() {
 	username=$(whoami)
 	group=$(groups|cut -f 1 -d ' ')
 
@@ -78,24 +84,88 @@ update_config() {
 		fi
 	fi
 
+	# a VPN network placeholder without a value would silently produce
+	# a broken config; see REQ-GEN-TEST-008
+	for _var in $(grep -o '@VPN[A-Z0-9_]*@' "$1" | tr -d @ | sort -u); do
+		if test -z "$(value_of ${_var})"; then
+			echo "FAIL: $1 uses @${_var}@ but ${_var} is not set; source random-vpnnet.sh (or random-net.sh) before update_config" >&2
+			exit 1
+		fi
+	done
+
+	vpnnet_subst=""
+	for _net in ${VPNNET_VARS}; do
+		for _var in ${_net} ${_net}_BASE ${_net}_ADDR; do
+			vpnnet_subst="${vpnnet_subst} -e s|@${_var}@|$(value_of ${_var})|g"
+		done
+	done
+
+	sed -i ${vpnnet_subst} \
+	       -e 's|@USERNAME@|'${username}'|g' \
+	       -e 's|@GROUP@|'${group}'|g' \
+	       -e 's|@SRCDIR@|'${srcdir}'|g' \
+	       -e 's|@ISOLATE_WORKERS@|'${ISOLATE_WORKERS}'|g' \
+	       -e 's|@OTP_FILE@|'${OTP_FILE}'|g' \
+	       -e 's|@CRLNAME@|'${CRLNAME}'|g' \
+	       -e 's|@PORT@|'${PORT}'|g' \
+	       -e 's|@ADDRESS@|'${ADDRESS}'|g' \
+	       -e 's|@VPNNET@|'${VPNNET}'|g' \
+	       -e 's|@VPNNET_BASE@|'${VPNNET_BASE}'|g' \
+	       -e 's|@VPNADDR@|'${VPNADDR}'|g' \
+	       -e 's|@VPNNET6@|'${VPNNET6}'|g' \
+	       -e 's|@VPNADDR6@|'${VPNADDR6}'|g' \
+	       -e 's|@ROUTE1@|'${ROUTE1}'|g' \
+	       -e 's|@ROUTE2@|'${ROUTE2}'|g' \
+	       -e 's|@MATCH_CIPHERS@|'${MATCH_CIPHERS}'|g' \
+	       -e 's|@OCCTL_SOCKET@|'${OCCTL_SOCKET}'|g' \
+	       -e 's|@LISTEN_NS@|'${LISTEN_NS}'|g' \
+	       -e 's|@CONFIG_PER_USER_DIR@|'${CONFIG_PER_USER_DIR}'|g' \
+	       -e 's|@RADIUSCLIENT_DIR@|'${RADIUSCLIENT_DIR}'|g' "$1"
+}
+
+# update_config FILE: materializes tests/data/FILE into $CONFIG
+update_config() {
+	file=$1
 	cp "${srcdir}/data/${file}" "$file.$$.tmp"
-	sed -i -e 's|@USERNAME@|'${username}'|g' "$file.$$.tmp" \
-	       -e 's|@GROUP@|'${group}'|g' "$file.$$.tmp" \
-	       -e 's|@SRCDIR@|'${srcdir}'|g' "$file.$$.tmp" \
-	       -e 's|@ISOLATE_WORKERS@|'${ISOLATE_WORKERS}'|g' "$file.$$.tmp" \
-	       -e 's|@OTP_FILE@|'${OTP_FILE}'|g' "$file.$$.tmp" \
-	       -e 's|@CRLNAME@|'${CRLNAME}'|g' "$file.$$.tmp" \
-	       -e 's|@PORT@|'${PORT}'|g' "$file.$$.tmp" \
-	       -e 's|@ADDRESS@|'${ADDRESS}'|g' "$file.$$.tmp" \
-	       -e 's|@VPNNET@|'${VPNNET}'|g' "$file.$$.tmp" \
-	       -e 's|@VPNNET6@|'${VPNNET6}'|g' "$file.$$.tmp" \
-	       -e 's|@ROUTE1@|'${ROUTE1}'|g' "$file.$$.tmp" \
-	       -e 's|@ROUTE2@|'${ROUTE2}'|g' "$file.$$.tmp" \
-	       -e 's|@MATCH_CIPHERS@|'${MATCH_CIPHERS}'|g' "$file.$$.tmp" \
-	       -e 's|@OCCTL_SOCKET@|'${OCCTL_SOCKET}'|g' "$file.$$.tmp" \
-	       -e 's|@LISTEN_NS@|'${LISTEN_NS}'|g' "$file.$$.tmp" \
-	       -e 's|@RADIUSCLIENT_DIR@|'${RADIUSCLIENT_DIR}'|g' "$file.$$.tmp"
+	_subst_placeholders "$file.$$.tmp"
 	CONFIG="$file.$$.tmp"
+}
+
+# update_config_dir DIR: materializes the per-user or per-group config
+# directory tests/data/DIR into $CONFIG_PER_USER_DIR; call it before
+# update_config so that @CONFIG_PER_USER_DIR@ in the server config resolves.
+update_config_dir() {
+	dir=$1
+	rm -rf "$dir.$$.tmp"
+	cp -r "${srcdir}/data/${dir}" "$dir.$$.tmp"
+	for f in "$dir.$$.tmp"/*; do
+		_subst_placeholders "$f"
+	done
+	CONFIG_PER_USER_DIR="$(pwd)/$dir.$$.tmp"
+}
+
+# update_raddb: gives this test a private copy of the FreeRADIUS directory
+# in $RADDB_DIR, with the users file materialized so that its framed
+# addresses fall in the test's generated networks; see REQ-GEN-TEST-010
+update_raddb() {
+	rm -rf "raddb.$$.tmp"
+	cp -r "${RADDB_DIR}" "raddb.$$.tmp"
+	_subst_placeholders "raddb.$$.tmp/users"
+	# FreeRADIUS refuses group- or world-writable configuration
+	chmod -R go-w "raddb.$$.tmp"
+	RADDB_DIR="$(pwd)/raddb.$$.tmp"
+}
+
+# cookie_token COOKIE: prints the webvpn token of a cookie printed by
+# openconnect --authenticate or --cookieonly. openconnect >= 9 prefixes the
+# token with "openconnect_strapkey=...; webvpn="; older versions print the
+# raw token.
+cookie_token() {
+	if echo "$1" | grep -q "webvpn=";then
+		echo "$1" | sed 's/.*webvpn=\([^;]*\).*/\1/' | tr -d ' \r\n'
+	else
+		printf '%s' "$1"
+	fi
 }
 
 fail() {
@@ -106,39 +176,7 @@ fail() {
    exit 1
 }
 
-launch_server() {
-	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1;then
-	    $SERV $* -d 3 &
-	else
-	    $SERV $* >/dev/null 2>&1 &
-	fi
-	LOCALPID="$!";
-	trap "[ ! -z \"${LOCALPID}\" ] && kill ${LOCALPID};" 15
-	wait "${LOCALPID}"
-	LOCALRET="$?"
-	if [ "${LOCALRET}" != "0" ] && [ "${LOCALRET}" != "143" ] ; then
-		 # Houston, we'v got a problem...
-		 exit 1
-	fi
-}
-
-launch_sr_server() {
-	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1;then
-		LD_PRELOAD=libsocket_wrapper.so:libuid_wrapper.so UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* -d 3 &
-	else
-		LD_PRELOAD=libsocket_wrapper.so:libuid_wrapper.so UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* >/dev/null 2>&1 &
-	fi
-	LOCALPID="$!";
-	trap "[ ! -z \"${LOCALPID}\" ] && kill ${LOCALPID};" 15
-	wait "${LOCALPID}"
-	LOCALRET="$?"
-	if [ "${LOCALRET}" != "0" ] && [ "${LOCALRET}" != "143" ] ; then
-		 # Houston, we'v got a problem...
-		 exit 1
-	fi
-}
-
-launch_pam_server() {
+launch_simple_pam_server() {
 	test -z "${TEST_PAMDIR}" && exit 2
 	export PAM_WRAPPER_DEBUGLEVEL=3
 	export PAM_WRAPPER_SERVICE_DIR="${builddir}/pam.$$.tmp/"
@@ -167,48 +205,46 @@ launch_pam_server() {
 	else
 		LD_PRELOAD=libnss_wrapper.so:${SR}libpam_wrapper.so:libuid_wrapper.so PAM_WRAPPER=1 UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $PRELOAD_CMD $SERV $* >/dev/null 2>&1 &
 	fi
-	LOCALPID="$!";
 	unset NSS_WRAPPER_PASSWD
 	unset NSS_WRAPPER_GROUP
-	trap "[ ! -z \"${LOCALPID}\" ] && kill ${LOCALPID};" 15
-	wait "${LOCALPID}"
-	LOCALRET="$?"
-	if [ "${LOCALRET}" != "0" ] && [ "${LOCALRET}" != "143" ] ; then
-		 # Houston, we'v got a problem...
-		 exit 1
+}
+
+launch_simple_sr_pam_server() {
+	SOCKET_WRAPPER=1 launch_simple_pam_server $*
+}
+
+# If SYSLOG_SHIM_OUT is set (and SYSLOG_SHIM points at the built shim),
+# echoes ":${SYSLOG_SHIM}" so callers can append it to an LD_PRELOAD chain
+# and have syslog(3)/openlog(3) calls recorded to $SYSLOG_SHIM_OUT (see
+# tests/syslog-shim.c). Echoes nothing otherwise, so callers that don't use
+# it see no change in behavior.
+_syslog_shim_ld_preload() {
+	if test -n "${SYSLOG_SHIM_OUT}" && test -n "${SYSLOG_SHIM}";then
+		printf ':%s' "${SYSLOG_SHIM}"
 	fi
 }
 
-launch_sr_pam_server() {
-	SOCKET_WRAPPER=1 launch_pam_server $*
-}
-
 launch_simple_sr_server() {
+	preload="libsocket_wrapper.so:libuid_wrapper.so$(_syslog_shim_ld_preload)"
 	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1;then
-		LD_PRELOAD=libsocket_wrapper.so:libuid_wrapper.so UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* -d 3 &
+		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* -d 3 &
 	else
-		LD_PRELOAD=libsocket_wrapper.so:libuid_wrapper.so UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* >/dev/null 2>&1 &
+		LD_PRELOAD=${preload} UID_WRAPPER=1 UID_WRAPPER_ROOT=1 $SERV $* >/dev/null 2>&1 &
 	fi
 }
 
 launch_simple_server() {
+	preload="$(_syslog_shim_ld_preload)"
+	preload="${preload#:}"
 	if test -n "${VERBOSE}" && test "${VERBOSE}" -ge 1;then
-		$PRELOAD_CMD $SERV $* &
+		LD_PRELOAD=${preload} $PRELOAD_CMD $SERV $* &
 	else
-		$PRELOAD_CMD $SERV $* >/dev/null 2>&1 &
+		LD_PRELOAD=${preload} $PRELOAD_CMD $SERV $* >/dev/null 2>&1 &
 	fi
 }
 
-launch_debug_server() {
-	valgrind --leak-check=full $SERV $* >out.txt 2>&1 &
-	LOCALPID="$!";
-	trap "[ ! -z \"${LOCALPID}\" ] && kill ${LOCALPID};" 15
-	wait "${LOCALPID}"
-	LOCALRET="$?"
-	if [ "${LOCALRET}" != "0" ] && [ "${LOCALRET}" != "143" ] ; then
-		 # Houston, we'v got a problem...
-		 exit 1
-	fi
+launch_simple_debug_server() {
+	PRELOAD_CMD="valgrind --leak-check=full" VERBOSE=1 launch_simple_server $*
 }
 
 wait_server() {
@@ -225,7 +261,7 @@ cleanup() {
 	wait
 	test -n "${PAM_WRAPPER_SERVICE_DIR}" && rm -rf ${PAM_WRAPPER_SERVICE_DIR}
 	test -n "${SOCKDIR}" && rm -rf ${SOCKDIR}
-	rm -f ${CONFIG}
+	rm -f ${CONFIG} ${OC_OUT} ${OC_LOG}
 	return $ret
 }
 
@@ -247,10 +283,78 @@ cleanup_client_server() {
 	test -n "${CLIPID}" && test -f "${CLIPID}" && kill $(cat ${CLIPID}) >/dev/null 2>&1
 	test -n "${CLIPID}" && rm -f "${CLIPID}" >/dev/null 2>&1
 	sleep 2
-	test -n "${PID}" && kill ${PID} >/dev/null 2>&1
-	test -n "${PID}" && wait ${PID} 2>/dev/null
+	if test -n "${PID}"; then
+		kill ${PID} >/dev/null 2>&1
+		# Wait up to 10 s for graceful exit; force-kill if main is stuck
+		# (e.g. blocked on a sec-mod IPC call during shutdown).
+		for _cleanup_i in $(seq 1 10); do
+			kill -0 "${PID}" 2>/dev/null || break
+			sleep 1
+		done
+		kill -9 "${PID}" 2>/dev/null
+		wait ${PID} 2>/dev/null
+	fi
 	test -n "${PIDFILE}" && rm -f "${PIDFILE}" >/dev/null 2>&1
+	test -n "${DEFAULT_ROUTE_FILE}" && rm -f "${DEFAULT_ROUTE_FILE}" >/dev/null 2>&1
 	test -n "${CONFIG}" && rm -f "${CONFIG}" >/dev/null 2>&1
+}
+
+# require_oc_client: skips the test when python3, which tests/oc-client.py
+# needs, is missing
+require_oc_client() {
+	if ! test -x "$(command -v python3)"; then
+		echo "python3 is needed to run this test"
+		exit 77
+	fi
+	OC_OUT="oc-client.$$.out"
+	OC_LOG="oc-client.$$.log"
+}
+
+# oc_client [OPTIONS] COMMAND [ARGS]: runs tests/oc-client.py
+# (REQ-GEN-TEST-014) against the server at ADDRESS:PORT, through
+# socket_wrapper when the test uses it, or at localhost:PORT otherwise
+oc_client() {
+	env ${SOCKDIR:+LD_PRELOAD=libsocket_wrapper.so} \
+		python3 "${srcdir}/oc-client.py" \
+		--address ${ADDRESS:-localhost} --port ${PORT} "$@"
+}
+
+# oc_run [OPTIONS] COMMAND [ARGS]: runs oc_client, keeping what it observed
+# in OC_OUT and its exchange with the server in OC_LOG
+oc_run() {
+	oc_client --output ${OC_OUT} --log ${OC_LOG} "$@"
+}
+
+# oc_fail WHAT: shows what the last oc_run observed and exchanged, and the
+# server's log if SERVER_LOG names one, then fails the test with WHAT
+oc_fail() {
+	echo "--- client output:"
+	cat ${OC_OUT}
+	echo "--- client exchange:"
+	cat ${OC_LOG}
+	if test -n "${SERVER_LOG}"; then
+		echo "--- server log:"
+		cat ${SERVER_LOG}
+	fi
+	fail $PID "$1"
+}
+
+# oc_expect PATTERN WHAT: fails with WHAT unless a line the last oc_run
+# printed starts with the extended regular expression PATTERN
+oc_expect() {
+	grep -Eq -- "^($1)" ${OC_OUT} || oc_fail "$2: expected a line '$1'"
+}
+
+# oc_expect_not PATTERN WHAT: fails with WHAT if a line the last oc_run
+# printed starts with PATTERN
+oc_expect_not() {
+	! grep -Eq -- "^($1)" ${OC_OUT} || oc_fail "$2: unexpected line '$1'"
+}
+
+# oc_value NAME: prints the value of the first 'NAME: value' line the last
+# oc_run printed
+oc_value() {
+	sed -n "s/^$1: //p" ${OC_OUT} | head -n 1
 }
 
 # Check for a utility to list ports.  Both ss and netstat will list

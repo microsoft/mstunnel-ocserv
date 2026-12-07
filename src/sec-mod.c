@@ -17,7 +17,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,17 +30,17 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <system.h>
+#include "common/system.h"
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/un.h>
-#include <common.h>
-#include <main.h>
-#include <sec-mod.h>
-#include <tlslib.h>
-#include <ipc.pb-c.h>
-#include <sec-mod-sup-config.h>
-#include <sec-mod-resume.h>
+#include "common/common.h"
+#include "main.h"
+#include "sec-mod.h"
+#include "tlslib.h"
+#include "ipc.pb-c.h"
+#include "sec-mod-sup-config.h"
+#include "sec-mod-resume.h"
 #include "gnulib/cloexec.h"
 #include <assert.h>
 
@@ -376,6 +376,34 @@ static int process_worker_packet(void *pool, int cfd, pid_t pid,
 
 		ret = handle_sec_auth_cont(cfd, sec, auth_cont);
 		sec_auth_cont_msg__free_unpacked(auth_cont, &pa);
+		return ret;
+	}
+	case CMD_SEC_OIDC_START: {
+		SecOidcStartMsg *tmsg;
+
+		tmsg = sec_oidc_start_msg__unpack(&pa, data.size, data.data);
+		if (tmsg == NULL) {
+			seclog(sec, LOG_INFO,
+			       "error unpacking oidc start message");
+			return -1;
+		}
+
+		ret = handle_sec_oidc_start(cfd, sec, tmsg);
+		sec_oidc_start_msg__free_unpacked(tmsg, &pa);
+		return ret;
+	}
+	case CMD_SEC_OIDC_FINISH: {
+		SecOidcFinishMsg *tmsg;
+
+		tmsg = sec_oidc_finish_msg__unpack(&pa, data.size, data.data);
+		if (tmsg == NULL) {
+			seclog(sec, LOG_INFO,
+			       "error unpacking oidc finish message");
+			return -1;
+		}
+
+		ret = handle_sec_oidc_finish(cfd, sec, tmsg);
+		sec_oidc_finish_msg__free_unpacked(tmsg, &pa);
 		return ret;
 	}
 	case RESUME_STORE_REQ: {
@@ -980,7 +1008,8 @@ static int load_keys(sec_mod_st *sec, unsigned int force)
 void sec_mod_server(void *main_pool, void *config_pool,
 		    struct list_head *vconfig, const char *socket_file,
 		    int cmd_fd, int cmd_fd_sync, size_t hmac_key_length,
-		    const uint8_t *hmac_key, const uint8_t instance_id)
+		    const uint8_t *hmac_key, const uint8_t *sso_key,
+		    unsigned int sec_mod_instance_index)
 {
 	struct sockaddr_un sa;
 	socklen_t sa_len;
@@ -1027,7 +1056,9 @@ void sec_mod_server(void *main_pool, void *config_pool,
 	sec->config_pool = config_pool;
 	sec->sec_mod_pool = sec_mod_pool;
 	memcpy((uint8_t *)sec->hmac_key, hmac_key, hmac_key_length);
-	sec->sec_mod_instance_id = instance_id;
+	sec->sec_mod_instance_index = sec_mod_instance_index;
+	memcpy(sec->sso_key.key, sso_key, sizeof(sec->sso_key.key));
+	sec->sso_key.sec_mod_instance_index = sec_mod_instance_index;
 
 	tls_cache_init(sec, &sec->tls_db);
 	sup_config_init(sec);

@@ -17,11 +17,16 @@ syntax = "proto2";
  *   - Retired numbers are marked with a comment; do not reclaim them.
  *
  * Memory model:
- *   These messages are never packed/unpacked for IPC.  protoc-c is used only
- *   to generate the C struct (with has_X presence fields) and the
- *   ProtobufCMessageDescriptor.  All string/bytes/sub-message pointers are
- *   talloc children of the ReloadableConfig allocation; talloc_free(config)
- *   cascades to all associated memory.
+ *   These messages are never sent over IPC.  They are packed and unpacked
+ *   only by src/config-copy.c, to deep-copy a vhost's configuration.  All
+ *   string/bytes/sub-message pointers are talloc children of the
+ *   ReloadableConfig allocation; talloc_free(config) cascades to all
+ *   associated memory.
+ *
+ *   For that copy to work, a required field must always be set (packing a
+ *   NULL required string crashes), and a string or bytes field must not have
+ *   a [default = ...]: unpack would point it to protobuf-c's static default,
+ *   which is not talloc memory.
  */
 
 import "ipc.proto";   /* reuse fw_port_st */
@@ -59,6 +64,12 @@ message KkdcpRealmConfig {
 message KkdcpConfig {
   optional string           url    = 1;
   repeated KkdcpRealmConfig realms = 2;
+}
+
+/* An entry of the select-group option */
+message SelectGroup {
+  required string name  = 1;
+  optional string label = 2; /* absent: clients are shown the name */
 }
 
 message ReloadableConfig {
@@ -103,7 +114,9 @@ message ReloadableConfig {
   optional uint32 max_same_clients       = 35; /* [scope: vhost user] */
   optional uint32 use_utmp               = 36; /* [scope: global] */
   optional uint32 tunnel_all_dns         = 37; /* [scope: vhost user] */
-  optional uint32 use_occtl              = 38; /* [scope: global] */
+  /* field 38 (use_occtl) moved to static_cfg_st: the occtl socket is
+   * set up only at startup */
+  reserved 38;
   optional uint32 try_mtu                = 39; /* [scope: global] */
   optional uint32 cisco_client_compat    = 40; /* [scope: vhost] */
   optional uint32 cisco_svc_client_compat = 41; /* [scope: vhost] */
@@ -157,12 +170,12 @@ message ReloadableConfig {
   /* String arrays                                                        */
   /* ------------------------------------------------------------------ */
 
-  repeated string group_list            = 200; /* [scope: vhost] select_group */
-  repeated string friendly_group_list   = 201; /* [scope: vhost] parallel to group_list */
+  /* fields 200, 201 retired — do not reuse */
   repeated string custom_header         = 202; /* [scope: vhost] */
   repeated string split_dns             = 203; /* [scope: vhost user] */
   repeated string included_http_headers = 204; /* [scope: vhost] */
   repeated string known_iroutes         = 205; /* [scope: vhost] */
+  repeated SelectGroup select_groups    = 206; /* [scope: vhost] select_group */
 
   /* ------------------------------------------------------------------ */
   /* Nested messages and special repeated fields                          */

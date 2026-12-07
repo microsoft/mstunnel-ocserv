@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,20 +27,20 @@
 #include <grp.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <common.h>
-#include <ip-util.h>
+#include "common/common.h"
+#include "ip-util.h"
 #include <ctype.h>
-#include <auth/pam.h>
-#include <acct/pam.h>
-#include <auth/radius.h>
-#include <acct/radius.h>
-#include <auth/plain.h>
-#include <auth/gssapi.h>
-#include <auth/openidconnect.h>
-#include <auth/common.h>
-#include <sec-mod-sup-config.h>
-#include <sec-mod-acct.h>
-#include "inih/ini.h"
+#include "auth/pam.h"
+#include "acct/pam.h"
+#include "auth/radius.h"
+#include "acct/radius.h"
+#include "auth/plain.h"
+#include "auth/gssapi.h"
+#include "auth/openidconnect.h"
+#include "auth/common.h"
+#include "sec-mod-sup-config.h"
+#include "sec-mod-acct.h"
+#include <inih/ini.h>
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -48,16 +48,17 @@
 #include <netdb.h>
 #include <assert.h>
 
-#include <vpn.h>
-#include <cfg.pb-c.h>
-#include <main.h>
-#include <tlslib.h>
-#include <occtl/ctl.h>
+#include "vpn.h"
+#include "cfg.pb-c.h"
+#include "main.h"
+#include "tlslib.h"
+#include "occtl/ctl.h"
 #include <gnutls/crypto.h>
 #include "common-config.h"
+#include "config-copy.h"
 
 #include <getopt.h>
-#include <snapshot.h>
+#include "common/snapshot.h"
 
 #define OLD_DEFAULT_CFG_FILE "/etc/ocserv.conf"
 #define DEFAULT_CFG_FILE "/etc/ocserv/ocserv.conf"
@@ -110,32 +111,6 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 			fprintf(stderr, ERRSTR "memory\n");                 \
 			exit(EXIT_FAILURE);                                 \
 		}                                                           \
-	}
-
-#define READ_MULTI_BRACKET_LINE(varname, varname2, num)                    \
-	{                                                                  \
-		if (varname == NULL || varname2 == NULL) {                 \
-			num = 0;                                           \
-			varname = talloc_array(pool, char *,               \
-					       DEFAULT_CONFIG_ENTRIES);    \
-			varname2 = talloc_array(pool, char *,              \
-						DEFAULT_CONFIG_ENTRIES);   \
-			if (varname == NULL || varname2 == NULL) {         \
-				fprintf(stderr, ERRSTR "memory\n");        \
-				exit(EXIT_FAILURE);                        \
-			}                                                  \
-		}                                                          \
-		if (num < DEFAULT_CONFIG_ENTRIES) {                        \
-			char *xp;                                          \
-			varname[num] = talloc_strdup(pool, value);         \
-			xp = strchr(varname[num], '[');                    \
-			if (xp != NULL)                                    \
-				*xp = 0;                                   \
-			varname2[num] = get_brackets_string1(pool, value); \
-			num++;                                             \
-			varname[num] = NULL;                               \
-			varname2[num] = NULL;                              \
-		}                                                          \
 	}
 
 #define PREAD_STRING(pool, varname)                         \
@@ -265,6 +240,34 @@ static auth_types_st avail_auth_types[] = {
 	  oidc_get_brackets_string },
 #endif
 };
+
+/*
+ * Only one OpenID Connect method may be configured on a virtual host.
+ * The worker falls back from one method to the next, but sec-mod looks up
+ * the method which handles the browser login once, so with two of them the
+ * two processes could act on different configurations.
+ */
+static void check_for_duplicate_oidc_auth(struct static_cfg_st *config,
+					  const char *vhostname,
+					  unsigned int type)
+{
+	unsigned int i;
+
+	if ((type & AUTH_TYPE_OIDC) == 0)
+		return;
+
+	for (i = 0; i < MAX_AUTH_METHODS; i++) {
+		if (config->auth[i].enabled == 0)
+			break;
+		if (config->auth[i].type & AUTH_TYPE_OIDC) {
+			fprintf(stderr,
+				ERRSTR
+				"%s: you cannot configure more than one OpenID Connect method\n",
+				vhostname);
+			exit(EXIT_FAILURE);
+		}
+	}
+}
 
 static void check_for_duplicate_password_auth(struct static_cfg_st *config,
 					      const char *vhostname,
@@ -405,6 +408,9 @@ static void figure_auth_funcs(void *pool, const char *vhostname,
 					check_for_duplicate_password_auth(
 						config, vhostname,
 						avail_auth_types[i].type);
+					check_for_duplicate_oidc_auth(
+						config, vhostname,
+						avail_auth_types[i].type);
 					config->auth[x].amod =
 						avail_auth_types[i].mod;
 					config->auth[x].type |=
@@ -508,63 +514,112 @@ static void figure_acct_funcs(void *pool, const char *vhostname,
 			vhostname, config->acct.name);
 }
 
-/* Two-phase talloc allocator for protobuf-c unpack */
-struct cfg_alloc_ctx {
-	TALLOC_CTX *pool;
-	void *top; /* NULL until first alloc */
-};
-
-static void *cfg_talloc_alloc(void *data, size_t size)
+/* Gives a named vhost, once the configuration is parsed, the default vhost's
+ * values of every list option its section did not set. It must run before
+ * lists are computed from the configuration (iroutes, kkdcp,
+ * auto-select-group), so that those are never inherited. It replaces
+ * vhost->config, so nothing outside it may be allocated under it. */
+static void inherit_unset_lists(vhost_cfg_st *vhost,
+				const ReloadableConfig *def)
 {
-	struct cfg_alloc_ctx *ctx = data;
-
-	if (ctx->top == NULL) {
-		ctx->top = talloc_size(ctx->pool, size);
-		return ctx->top;
-	}
-	return talloc_size(ctx->top, size);
-}
-
-static void cfg_talloc_free(void *data, void *ptr)
-{
-	(void)data;
-	talloc_free(ptr);
-}
-
-/*
- * cfg_copy_from_default - deep-copy a ReloadableConfig via protobuf pack+unpack.
- *
- * All fields (strings, repeated, sub-messages) are talloc-allocated under the
- * returned ReloadableConfig so a single talloc_free(copy) releases everything.
- */
-static ReloadableConfig *cfg_copy_from_default(const ReloadableConfig *def,
-					       TALLOC_CTX *pool)
-{
-	struct cfg_alloc_ctx ctx = { .pool = pool, .top = NULL };
-	ProtobufCAllocator alloc = {
-		.alloc = cfg_talloc_alloc,
-		.free = cfg_talloc_free,
-		.allocator_data = &ctx,
-	};
-	size_t len;
-	uint8_t *buf;
 	ReloadableConfig *copy;
 
-	len = reloadable_config__get_packed_size(def);
-	buf = talloc_size(pool, len);
-	if (buf == NULL) {
+	copy = cfg_inherit_lists(vhost->config, def, vhost->pool);
+	if (copy == NULL) {
 		fprintf(stderr, ERRSTR "memory\n");
 		exit(EXIT_FAILURE);
 	}
-	reloadable_config__pack(def, buf);
-	copy = (ReloadableConfig *)protobuf_c_message_unpack(
-		&reloadable_config__descriptor, &alloc, len, buf);
-	talloc_free(buf);
-	if (copy == NULL) {
-		fprintf(stderr, ERRSTR "protobuf unpack failed\n");
+	vhost->config = copy;
+}
+
+/* Adds one value of an option that may be given several times */
+static void add_list_value(void *pool, char ***list, size_t *size,
+			   const char *value)
+{
+	if (_add_multi_line_val(pool, list, size, value) < 0) {
+		fprintf(stderr, ERRSTR "memory\n");
 		exit(EXIT_FAILURE);
 	}
-	return copy;
+}
+
+static void clear_select_groups(ReloadableConfig *config)
+{
+	talloc_free(config->select_groups);
+	config->select_groups = NULL;
+	config->n_select_groups = 0;
+}
+
+static void add_select_group(ReloadableConfig *config, const char *name,
+			     const char *label)
+{
+	SelectGroup **groups;
+	SelectGroup *group;
+
+	groups = talloc_realloc(config, config->select_groups, SelectGroup *,
+				config->n_select_groups + 1);
+	if (groups == NULL)
+		goto fail;
+	config->select_groups = groups;
+
+	group = talloc(config, SelectGroup);
+	if (group == NULL)
+		goto fail;
+	select_group__init(group);
+
+	group->name = talloc_strdup(group, name);
+	if (group->name == NULL)
+		goto fail;
+
+	if (label != NULL && label[0] != 0) {
+		group->label = talloc_strdup(group, label);
+		if (group->label == NULL)
+			goto fail;
+	}
+
+	groups[config->n_select_groups++] = group;
+	return;
+
+fail:
+	fprintf(stderr, ERRSTR "memory\n");
+	exit(EXIT_FAILURE);
+}
+
+/* Parses the "name[label]" value of the select-group option */
+static void read_select_group(ReloadableConfig *config, const char *value)
+{
+	char *name, *label, *p;
+
+	name = talloc_strdup(config, value);
+	if (name == NULL) {
+		fprintf(stderr, ERRSTR "memory\n");
+		exit(EXIT_FAILURE);
+	}
+
+	p = strchr(name, '[');
+	if (p != NULL)
+		*p = 0;
+	label = get_brackets_string1(config, value);
+
+	add_select_group(config, name, label);
+
+	talloc_free(name);
+	talloc_free(label);
+}
+
+/* A named vhost without 'auth' takes enable-auth and acct from the default
+ * vhost along with its auth (REQ-CONFIG-CFG-011), so setting either of them
+ * in its section is a configuration error. */
+static void refuse_without_auth(vhost_cfg_st *vhost, const char *option,
+				bool set)
+{
+	if (!set)
+		return;
+
+	fprintf(stderr,
+		ERRSTR
+		"%s'%s' cannot be set in a virtual host that does not set 'auth'\n",
+		PREFIX_VHOST(vhost), option);
+	exit(EXIT_FAILURE);
 }
 
 #ifdef HAVE_GSSAPI
@@ -572,7 +627,7 @@ static void parse_kkdcp(ReloadableConfig *config, char **urlfw,
 			unsigned int urlfw_size)
 {
 	unsigned int i, j;
-	char *path, *server, *port, *realm;
+	char *line, *path, *server, *port, *realm;
 	struct addrinfo hints, *res;
 	int ret;
 	KkdcpConfig *kkdcp;
@@ -589,7 +644,14 @@ static void parse_kkdcp(ReloadableConfig *config, char **urlfw,
 	for (i = 0; i < urlfw_size; i++) {
 		memset(&hints, 0, sizeof(hints));
 
-		parse_kkdcp_string(urlfw[i], &hints.ai_socktype, &port, &server,
+		/* parsed on a copy, as a named vhost may parse the default
+		 * vhost's lines again */
+		line = talloc_strdup(config, urlfw[i]);
+		if (line == NULL) {
+			fprintf(stderr, ERRSTR "memory\n");
+			exit(EXIT_FAILURE);
+		}
+		parse_kkdcp_string(line, &hints.ai_socktype, &port, &server,
 				   &path, &realm);
 
 		ret = getaddrinfo(server, port, &hints, &res);
@@ -652,10 +714,42 @@ static void parse_kkdcp(ReloadableConfig *config, char **urlfw,
 		kkdcp_realm->realm = talloc_strdup(kkdcp_realm, realm);
 
 		freeaddrinfo(res);
+		talloc_free(line);
 
 		kkdcp->realms[kkdcp->n_realms] = kkdcp_realm;
 		kkdcp->n_realms++;
 	}
+}
+
+/* A named vhost that does not set kkdcp inherits the default vhost's
+ * (REQ-CONFIG-CFG-010) */
+static void load_kkdcp(vhost_cfg_st *vhost, vhost_cfg_st *defvhost)
+{
+	if (vhost->urlfw_size > 0)
+		parse_kkdcp(vhost->config, vhost->urlfw, vhost->urlfw_size);
+	else if (defvhost != NULL && defvhost->urlfw_size > 0)
+		parse_kkdcp(vhost->config, defvhost->urlfw,
+			    defvhost->urlfw_size);
+}
+
+static void free_kkdcp_urls(struct list_head *head)
+{
+	vhost_cfg_st *vhost = NULL;
+
+	list_for_each(head, vhost, list)
+	{
+		talloc_free(vhost->urlfw);
+		vhost->urlfw = NULL;
+		vhost->urlfw_size = 0;
+	}
+}
+#else
+static void load_kkdcp(vhost_cfg_st *vhost, vhost_cfg_st *defvhost)
+{
+}
+
+static void free_kkdcp_urls(struct list_head *head)
+{
 }
 #endif
 
@@ -882,7 +976,7 @@ static vhost_cfg_st *vhost_add(void *pool, struct list_head *head,
 	return vhost;
 }
 
-struct ini_ctx_st {
+struct ini_st {
 	struct list_head *head;
 	unsigned int reload;
 	unsigned int is_worker;
@@ -943,7 +1037,7 @@ static char *sanitize_name(void *pool, const char *p)
 static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			   const char *_value)
 {
-	struct ini_ctx_st *ctx = _ctx;
+	struct ini_st *ctx = _ctx;
 	vhost_cfg_st *vhost, *vtmp = NULL, *defvhost;
 	unsigned int use_dbus;
 	ReloadableConfig *config;
@@ -974,11 +1068,32 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			return 1;
 		}
 
+		/* A section name that filled inih's buffer was truncated by it.
+		 * Accepting a truncated vhost name would register a host that
+		 * no client can ever select, and would merge two hosts sharing
+		 * a long prefix into one. */
+		if (strlen(section) >= INI_MAX_SECTION - 1) {
+			fprintf(stderr,
+				ERRSTR
+				"virtual host name is too long (truncated): '%s'\n",
+				section + 6);
+			return 0;
+		}
+
 		vname = sanitize_name(ctx->pool, section + 6);
 		if (vname == NULL || vname[0] == 0) {
 			fprintf(stderr,
 				ERRSTR "virtual host name is illegal '%s'\n",
 				section + 6);
+			return 0;
+		}
+
+		if (strlen(vname) > MAX_VHOST_NAME_LEN) {
+			fprintf(stderr,
+				ERRSTR
+				"virtual host name is too long (max %d): '%s'\n",
+				MAX_VHOST_NAME_LEN, vname);
+			talloc_free(vname);
 			return 0;
 		}
 
@@ -1011,14 +1126,16 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		}
 		talloc_free(vname);
 
-		/* Pre-populate this named vhost from the default vhost before
-		 * any of its options are parsed, so subsequent options overlay
-		 * the inherited values. */
+		/* Step 1: apply the default vhost's config, without its lists,
+		 * to a named vhost before its section is parsed, so that each
+		 * option the section sets replaces the inherited value
+		 * (REQ-CONFIG-CFG-002). Lists are applied in step 2, in
+		 * parse_cfg_file(). */
 		if (!vhost->cfg_inherited) {
 			ReloadableConfig *copy;
 
-			copy = cfg_copy_from_default(defvhost->config,
-						     vhost->pool);
+			copy = cfg_copy_without_lists(defvhost->config,
+						      vhost->pool);
 			if (copy == NULL) {
 				fprintf(stderr, ERRSTR "memory\n");
 				exit(EXIT_FAILURE);
@@ -1033,7 +1150,7 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 	if (value == NULL)
 		return 1;
 
-	/* read persistent configuration */
+	/* read non-reloadable configuration (global and vhost scope) */
 	if (vhost->auth_init == 0) {
 		pool = vhost;
 
@@ -1067,6 +1184,10 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			if (error_on_vhost(vhost->name, "udp-port"))
 				return 0;
 			READ_NUMERIC(vhost->static_config.udp_port);
+		} else if (strcmp(name, "listen-mptcp") == 0) {
+			if (error_on_vhost(vhost->name, "listen-mptcp"))
+				return 0;
+			READ_TF(vhost->static_config.listen_mptcp);
 		} else if (strcmp(name, "run-as-user") == 0) {
 			if (error_on_vhost(vhost->name, "run-as-user"))
 				return 0;
@@ -1121,6 +1242,19 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 				return 0;
 			PREAD_STRING(pool,
 				     vhost->static_config.occtl_socket_file);
+		} else if (strcmp(name, "use-dbus") == 0) {
+			if (error_on_vhost(vhost->name, "use-dbus"))
+				return 0;
+			READ_TF(use_dbus);
+			if (use_dbus != 0) {
+				fprintf(stderr, NOTESTR
+					"'use-dbus' was replaced by 'use-occtl'\n");
+				vhost->static_config.use_occtl = use_dbus;
+			}
+		} else if (strcmp(name, "use-occtl") == 0) {
+			if (error_on_vhost(vhost->name, "use-occtl"))
+				return 0;
+			READ_TF(vhost->static_config.use_occtl);
 		} else if (strcmp(name, "chroot-dir") == 0) {
 			if (error_on_vhost(vhost->name, "chroot-dir"))
 				return 0;
@@ -1142,6 +1276,14 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			if (error_on_vhost(vhost->name, "sec-mod-scale"))
 				return 0;
 			READ_NUMERIC(vhost->static_config.sec_mod_scale);
+			if (vhost->static_config.sec_mod_scale >
+			    MAX_SEC_MOD_INSTANCES) {
+				fprintf(stderr,
+					ERRSTR
+					"'sec-mod-scale' must not exceed %u\n",
+					MAX_SEC_MOD_INSTANCES);
+				return 0;
+			}
 		} else if (strcmp(name, "log-level") == 0) {
 			READ_NUMERIC(vhost->static_config.log_level);
 			global_log_prio = vhost->static_config.log_level;
@@ -1160,7 +1302,9 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			goto exit;
 	}
 
-	/* read the rest of the (non-permanent) configuration */
+	/* read the rest of the (non-permanent) configuration; only fields of
+	 * the config may be allocated under it, as inherit_unset_lists()
+	 * replaces it after parsing */
 	pool = vhost->config;
 	config = vhost->config;
 
@@ -1177,7 +1321,8 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		READ_TF_VC(append_routes);
 #ifdef HAVE_GSSAPI
 	} else if (strcmp(name, "kkdcp") == 0) {
-		READ_MULTI_LINE(vhost->urlfw, vhost->urlfw_size);
+		/* not under the config, which inherit_unset_lists() replaces */
+		add_list_value(vhost, &vhost->urlfw, &vhost->urlfw_size, value);
 #endif
 	} else if (strcmp(name, "tunnel-all-dns") == 0) {
 		READ_TF_VC(tunnel_all_dns);
@@ -1293,20 +1438,6 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 		if (error_on_vhost(vhost->name, "use-utmp"))
 			return 0;
 		READ_TF_VC(use_utmp);
-	} else if (strcmp(name, "use-dbus") == 0) {
-		if (error_on_vhost(vhost->name, "use-dbus"))
-			return 0;
-		READ_TF(use_dbus);
-		if (use_dbus != 0) {
-			fprintf(stderr, NOTESTR
-				"'use-dbus' was replaced by 'use-occtl'\n");
-			config->use_occtl = use_dbus;
-			config->has_use_occtl = 1;
-		}
-	} else if (strcmp(name, "use-occtl") == 0) {
-		if (error_on_vhost(vhost->name, "use-occtl"))
-			return 0;
-		READ_TF_VC(use_occtl);
 	} else if (strcmp(name, "try-mtu-discovery") == 0) {
 		if (error_on_vhost(vhost->name, "try-mtu-discovery"))
 			return 0;
@@ -1454,25 +1585,22 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 			}
 		}
 	} else if (strcmp(name, "custom-header") == 0) {
-		READ_MULTI_LINE(config->custom_header, config->n_custom_header);
+		add_list_value(pool, &config->custom_header,
+			       &config->n_custom_header, value);
 	} else if (strcmp(name, "split-dns") == 0) {
-		READ_MULTI_LINE(config->split_dns, config->n_split_dns);
+		add_list_value(pool, &config->split_dns, &config->n_split_dns,
+			       value);
 	} else if (strcmp(name, "included-http-headers") == 0) {
 		/* Don't use sanitized input since http header values can contain
 		 * optional trailing blanks and double quotes */
-		if (_add_multi_line_val(pool, &(config->included_http_headers),
-					&(config->n_included_http_headers),
-					_value) < 0) {
-			fprintf(stderr, ERRSTR "memory\n");
-			exit(EXIT_FAILURE);
-		}
+		add_list_value(pool, &config->included_http_headers,
+			       &config->n_included_http_headers, _value);
 	} else if (strcmp(name, "route") == 0) {
-		_add_multi_line_val(config->network, &config->network->routes,
-				    &config->network->n_routes, value);
+		add_list_value(config->network, &config->network->routes,
+			       &config->network->n_routes, value);
 	} else if (strcmp(name, "no-route") == 0) {
-		_add_multi_line_val(config->network,
-				    &config->network->no_routes,
-				    &config->network->n_no_routes, value);
+		add_list_value(config->network, &config->network->no_routes,
+			       &config->network->n_no_routes, value);
 	} else if (strcmp(name, "default-select-group") == 0) {
 		READ_STRING(config->default_select_group);
 	} else if (strcmp(name, "select-group-by-url") == 0) {
@@ -1480,27 +1608,16 @@ static int cfg_ini_handler(void *_ctx, const char *section, const char *name,
 	} else if (strcmp(name, "auto-select-group") == 0) {
 		READ_TF_VC(auto_select_group);
 	} else if (strcmp(name, "select-group") == 0) {
-		READ_MULTI_BRACKET_LINE(config->group_list,
-					config->friendly_group_list,
-					config->n_group_list);
-	} else if (strcmp(name, "dns") == 0) {
-		_add_multi_line_val(config->network, &config->network->dns,
-				    &config->network->n_dns, value);
-	} else if (strcmp(name, "ipv4-dns") == 0) {
-		_add_multi_line_val(config->network, &config->network->dns,
-				    &config->network->n_dns, value);
-	} else if (strcmp(name, "ipv6-dns") == 0) {
-		_add_multi_line_val(config->network, &config->network->dns,
-				    &config->network->n_dns, value);
-	} else if (strcmp(name, "nbns") == 0) {
-		_add_multi_line_val(config->network, &config->network->nbns,
-				    &config->network->n_nbns, value);
-	} else if (strcmp(name, "ipv4-nbns") == 0) {
-		_add_multi_line_val(config->network, &config->network->nbns,
-				    &config->network->n_nbns, value);
-	} else if (strcmp(name, "ipv6-nbns") == 0) {
-		_add_multi_line_val(config->network, &config->network->nbns,
-				    &config->network->n_nbns, value);
+		read_select_group(config, value);
+	} else if (strcmp(name, "dns") == 0 || strcmp(name, "ipv4-dns") == 0 ||
+		   strcmp(name, "ipv6-dns") == 0) {
+		add_list_value(config->network, &config->network->dns,
+			       &config->network->n_dns, value);
+	} else if (strcmp(name, "nbns") == 0 ||
+		   strcmp(name, "ipv4-nbns") == 0 ||
+		   strcmp(name, "ipv6-nbns") == 0) {
+		add_list_value(config->network, &config->network->nbns,
+			       &config->network->n_nbns, value);
 	} else if (strcmp(name, "route-add-cmd") == 0) {
 		if (error_on_vhost(vhost->name, "route-add-cmd"))
 			return 0;
@@ -1578,7 +1695,7 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 {
 	int ret, silent = 0;
 	ReloadableConfig *config;
-	struct ini_ctx_st ctx;
+	struct ini_st ctx;
 	vhost_cfg_st *vhost = NULL;
 	vhost_cfg_st *defvhost;
 
@@ -1693,10 +1810,24 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 	}
 #endif
 
-	/* apply configuration not yet applied.
-	 * We start from the last, which is the default server (firstly
-	 * added).
-	 */
+	/* Step 2: apply to each named vhost the default vhost's lists that its
+	 * section did not set (REQ-CONFIG-CFG-010). This must precede step 3,
+	 * which finalizes the default vhost first and adds to its config lists
+	 * computed from the configuration (kkdcp, iroutes, auto-select-group)
+	 * that a named vhost must not inherit. */
+	defvhost = default_vhost(head);
+	list_for_each(head, vhost, list)
+	{
+		if (vhost->cfg_inherited)
+			inherit_unset_lists(vhost, defvhost->config);
+	}
+
+	/* Step 3: apply what parsing alone does not: the authentication and
+	 * accounting methods, auto-select-group, iroutes, the non-reloadable
+	 * options a named vhost inherits, the TLS files and kkdcp. The default
+	 * vhost, added first and so last in the list, is finalized first, as
+	 * named vhosts take their authentication and non-reloadable options
+	 * from it. */
 	list_for_each_rev(head, vhost, list)
 	{
 		config = vhost->config;
@@ -1716,6 +1847,10 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 						PREFIX_VHOST(vhost));
 					exit(EXIT_FAILURE);
 				}
+				refuse_without_auth(vhost, "enable-auth",
+						    vhost->eauth_size > 0);
+				refuse_without_auth(vhost, "acct",
+						    vhost->acct != NULL);
 			} else {
 				figure_auth_funcs(vhost, PREFIX_VHOST(vhost),
 						  &vhost->static_config,
@@ -1737,23 +1872,28 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 		if (config->auto_select_group != 0 &&
 		    vhost->static_config.auth[0].amod != NULL &&
 		    vhost->static_config.auth[0].amod->group_list != NULL) {
-			unsigned int grp_sz = 0;
+			unsigned int grp_sz = 0, grp;
+			char **groups = NULL;
 
 			vhost->static_config.auth[0].amod->group_list(
 				config, vhost->static_config.auth[0].additional,
-				&config->group_list, &grp_sz);
-			config->n_group_list = grp_sz;
+				&groups, &grp_sz);
+
+			clear_select_groups(config);
+			for (grp = 0; grp < grp_sz; grp++)
+				add_select_group(config, groups[grp], NULL);
+
 			switch (vhost->static_config.auth[0].amod->type) {
 			case AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS:
-				pam_auth_group_list = config->group_list;
+				pam_auth_group_list = groups;
 				pam_auth_group_list_size = grp_sz;
 				break;
 			case AUTH_TYPE_GSSAPI:
-				gssapi_auth_group_list = config->group_list;
+				gssapi_auth_group_list = groups;
 				gssapi_auth_group_list_size = grp_sz;
 				break;
 			case AUTH_TYPE_PLAIN | AUTH_TYPE_USERNAME_PASS:
-				plain_auth_group_list = config->group_list;
+				plain_auth_group_list = groups;
 				plain_auth_group_list_size = grp_sz;
 				break;
 			}
@@ -1781,14 +1921,8 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 			tls_reload_crl(NULL, vhost, 1);
 		}
 
-#ifdef HAVE_GSSAPI
-		if (vhost->urlfw_size > 0) {
-			parse_kkdcp(config, vhost->urlfw, vhost->urlfw_size);
-			talloc_free(vhost->urlfw);
-			vhost->urlfw = NULL;
-			vhost->urlfw_size = 0;
-		}
-#endif
+		load_kkdcp(vhost, defvhost);
+
 		if (!ctx.is_worker)
 			fprintf(stderr,
 				NOTESTR
@@ -1797,6 +1931,9 @@ static void parse_cfg_file(void *pool, const char *file, struct list_head *head,
 				sup_config_name(
 					vhost->static_config.sup_config_type));
 	}
+
+	/* kept until here, as named vhosts may parse the default's */
+	free_kkdcp_urls(head);
 }
 
 #define VHOST_INHERIT(member) \
@@ -1862,6 +1999,7 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 	VHOST_INHERIT(stats_reset_time);
 	VHOST_INHERIT_STRDUP(socket_file_prefix);
 	VHOST_INHERIT_STRDUP(occtl_socket_file);
+	VHOST_INHERIT(use_occtl);
 	VHOST_INHERIT_STRDUP(chroot_dir);
 
 	/* --- [scope: vhost (non-reloadable)] — inherit if not set --- */
@@ -1906,12 +2044,33 @@ static void vhost_inherit_static_config(vhost_cfg_st *vhost,
 			defvhost->static_config.auth_methods;
 		memcpy(vhost->static_config.auth, defvhost->static_config.auth,
 		       sizeof(vhost->static_config.auth));
-	}
 
-	/* Accounting */
-	if (vhost->static_config.acct.amod == NULL &&
-	    defvhost->static_config.acct.amod != NULL)
+		/*
+		 * The redirect_uri of the browser login leads back to the
+		 * host it is configured for, while sec-mod keeps the pending
+		 * logins of each virtual host apart. A virtual host which
+		 * inherits it would send the browser to the default one,
+		 * where its login is unknown, so it needs its own.
+		 */
+		for (i = 0; i < vhost->static_config.auth_methods; i++) {
+			const auth_struct_st *auth =
+				&vhost->static_config.auth[i];
+
+			if ((auth->type & AUTH_TYPE_OIDC) &&
+			    auth->additional != NULL &&
+			    ((const oidc_cfg_st *)auth->additional)->mode ==
+				    OIDC_MODE_BROWSER) {
+				fprintf(stderr,
+					ERRSTR
+					"%sthe OpenID Connect browser login cannot be inherited from the default virtual host; set 'auth' with a redirect_uri of its own\n",
+					PREFIX_VHOST(vhost));
+				exit(EXIT_FAILURE);
+			}
+		}
+
+		/* accounting goes with the authentication methods */
 		vhost->static_config.acct = defvhost->static_config.acct;
+	}
 }
 
 /* sanity checks on config */
@@ -2124,6 +2283,22 @@ static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 	if (config->mobile_dpd == 0)
 		config->mobile_dpd = config->dpd;
 
+	/* select-group entries are matched against group names that are
+	 * stored in fixed-size (MAX_GROUPNAME_SIZE) worker buffers; an entry
+	 * that does not fit can never be selected by a client. */
+	for (j = 0; j < config->n_select_groups; j++) {
+		const char *group = config->select_groups[j]->name;
+
+		if (strlen(group) >= MAX_GROUPNAME_SIZE && !silent) {
+			fprintf(stderr,
+				WARNSTR
+				"%s'select-group' entry '%s' is %u bytes or longer and exceeds the maximum supported group name length (%u); it can never be selected\n",
+				PREFIX_VHOST(vhost), group,
+				(unsigned int)strlen(group),
+				(unsigned int)MAX_GROUPNAME_SIZE - 1);
+		}
+	}
+
 	if (config->cisco_client_compat) {
 		if (!config->dtls_legacy && !silent) {
 			fprintf(stderr,
@@ -2180,8 +2355,7 @@ static void check_cfg(vhost_cfg_st *vhost, vhost_cfg_st *defvhost,
 					  &config->network->routes[j]) != 0)
 			exit(EXIT_FAILURE);
 
-		if (strcmp(config->network->routes[j], "0.0.0.0/0") == 0 ||
-		    strcmp(config->network->routes[j], "default") == 0) {
+		if (ip_route_is_default(config->network->routes[j])) {
 			/* set default route */
 			for (i = 0; i < j; i++)
 				talloc_free(config->network->routes[i]);
@@ -2552,27 +2726,24 @@ void remove_pid_file(void)
 int _add_multi_line_val(void *pool, char ***varname, size_t *num,
 			const char *value)
 {
-	unsigned int _max = DEFAULT_CONFIG_ENTRIES;
-	void *tmp;
+	char **tmp;
+	char *str;
 
-	if (*varname == NULL) {
+	if (*varname == NULL)
 		*num = 0;
-		*varname = talloc_array(pool, char *, _max);
-		if (*varname == NULL)
-			return -1;
-	}
 
-	if (*num >= _max - 1) {
-		tmp = talloc_realloc(pool, *varname, char *, (*num) + 2);
-		if (tmp == NULL)
-			return -1;
-		*varname = tmp;
-	}
+	tmp = talloc_realloc(pool, *varname, char *, *num + 1);
+	if (tmp == NULL)
+		return -1;
+	*varname = tmp;
 
-	(*varname)[*num] = talloc_strdup(*varname, value);
+	str = talloc_strdup(*varname, value);
+	if (str == NULL)
+		return -1;
+
+	(*varname)[*num] = str;
 	(*num)++;
 
-	(*varname)[*num] = NULL;
 	return 0;
 }
 

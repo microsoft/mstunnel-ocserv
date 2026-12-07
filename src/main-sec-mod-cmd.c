@@ -16,7 +16,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,27 +29,28 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netdb.h>
-#include <system.h>
+#include "common/system.h"
 #include <errno.h>
 #include <limits.h>
 #include <sys/ioctl.h>
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
-#include <tlslib.h>
-#include "common.h"
+#include "tlslib.h"
+#include "common/common.h"
 #include "str.h"
 #include "setproctitle.h"
-#include <sec-mod.h>
-#include <ip-lease.h>
-#include <route-add.h>
-#include <ipc.pb-c.h>
-#include <script-list.h>
+#include "sec-mod.h"
+#include "ip-lease.h"
+#include "route-add.h"
+#include "ipc.pb-c.h"
+#include "script-list.h"
 #include "gnulib/cloexec.h"
 
-#include <vpn.h>
-#include <main.h>
-#include <main-ban.h>
-#include <ccan/list/list.h>
+#include "vpn.h"
+#include "main.h"
+#include "main-ban.h"
+#include "ip-util.h"
+#include "ccan/list/list.h"
 
 #ifdef HAVE_MALLOC_TRIM
 #include <malloc.h>
@@ -224,18 +225,27 @@ static void append_routes(sec_mod_instance_st *sec_mod_instance, proc_st *proc,
 			  GroupCfgSt *gc)
 {
 	vhost_cfg_st *vhost = proc->vhost;
+	/* a user without routes of its own gets the vhost's; with
+	 * append-routes, a user with routes gets them as well */
+	unsigned int vhost_routes = vhost->config->append_routes ||
+				    gc->routes == NULL;
+	/* a session with no routes is a full tunnel, which already
+	 * reaches the networks behind the other clients */
+	unsigned int full_tunnel = gc->routes == NULL &&
+				   vhost->config->network->n_routes == 0;
+	unsigned int n_iroutes = full_tunnel ? 0 :
+					       vhost->config->n_known_iroutes;
 
 	/* if we have known_iroutes, we must append them to the routes list */
-	if (vhost->config->n_known_iroutes > 0 ||
-	    vhost->config->append_routes) {
+	if (n_iroutes > 0 || vhost->config->append_routes) {
 		main_server_st *s = sec_mod_instance->server;
 		char **old_routes = gc->routes;
 		unsigned int old_routes_size = gc->n_routes;
 		unsigned int i, j, append;
 		unsigned int to_append = 0;
 
-		to_append = vhost->config->n_known_iroutes;
-		if (vhost->config->append_routes)
+		to_append = n_iroutes;
+		if (vhost_routes)
 			to_append += vhost->config->network->n_routes;
 
 		gc->routes =
@@ -254,46 +264,40 @@ static void append_routes(sec_mod_instance_st *sec_mod_instance, proc_st *proc,
 			gc->n_routes++;
 		}
 
-		if (gc->routes) {
-			/* Append any iroutes that are known and don't match the client's */
-			for (i = 0; i < vhost->config->n_known_iroutes; i++) {
-				append = 1;
-				for (j = 0; j < gc->n_iroutes; j++) {
-					if (strcmp(gc->iroutes[j],
-						   vhost->config
-							   ->known_iroutes[i]) ==
-					    0) {
-						append = 0;
-						break;
-					}
-				}
+		if (vhost_routes) {
+			/* Append all global routes */
+			for (i = 0; i < vhost->config->network->n_routes; i++) {
+				gc->routes[gc->n_routes] = talloc_strdup(
+					proc,
+					vhost->config->network->routes[i]);
+				if (gc->routes[gc->n_routes] == NULL)
+					break;
+				gc->n_routes++;
+			}
+		}
 
-				if (append) {
-					gc->routes[gc->n_routes] = talloc_strdup(
-						proc,
-						vhost->config->known_iroutes[i]);
-					if (gc->routes[gc->n_routes] == NULL)
-						break;
-					gc->n_routes++;
+		/* Append any iroutes that are known and don't match the client's */
+		for (i = 0; i < n_iroutes; i++) {
+			append = 1;
+			for (j = 0; j < gc->n_iroutes; j++) {
+				if (strcmp(gc->iroutes[j],
+					   vhost->config->known_iroutes[i]) ==
+				    0) {
+					append = 0;
+					break;
 				}
+			}
+
+			if (append) {
+				gc->routes[gc->n_routes] = talloc_strdup(
+					proc, vhost->config->known_iroutes[i]);
+				if (gc->routes[gc->n_routes] == NULL)
+					break;
+				gc->n_routes++;
 			}
 		}
 
 		if (vhost->config->append_routes) {
-			/* Append all global routes */
-			if (gc->routes) {
-				for (i = 0;
-				     i < vhost->config->network->n_routes;
-				     i++) {
-					gc->routes[gc->n_routes] = talloc_strdup(
-						proc, vhost->config->network
-							      ->routes[i]);
-					if (gc->routes[gc->n_routes] == NULL)
-						break;
-					gc->n_routes++;
-				}
-			}
-
 			/* Append no-routes */
 			if (vhost->config->network->n_no_routes == 0)
 				return;
@@ -343,12 +347,18 @@ static void apply_default_config(sec_mod_instance_st *sec_mod_instance,
 		gc->has_no_udp = 1;
 	}
 
+	append_routes(sec_mod_instance, proc, gc);
+
 	if (gc->routes == NULL) {
 		gc->routes = vhost->config->network->routes;
 		gc->n_routes = vhost->config->network->n_routes;
 	}
 
-	append_routes(sec_mod_instance, proc, gc);
+	/* a session that requests the default route gets no routes, like a
+	 * vhost that requests it; not earlier, as append_routes() gives a
+	 * user without routes the vhost's */
+	if (ip_routes_have_default(gc->routes, gc->n_routes))
+		gc->n_routes = 0;
 
 	if (gc->no_routes == NULL) {
 		gc->no_routes = vhost->config->network->no_routes;
@@ -744,8 +754,6 @@ int session_close(sec_mod_instance_st *sec_mod_instance, struct proc_st *proc)
 
 	PROTOBUF_ALLOCATOR(pa, proc);
 
-	ireq.uptime = time(NULL) - proc->conn_time;
-	ireq.has_uptime = 1;
 	ireq.bytes_in = proc->bytes_in;
 	ireq.has_bytes_in = 1;
 	ireq.bytes_out = proc->bytes_out;
@@ -839,20 +847,29 @@ static void clear_unneeded_mem(struct list_head *vconfig)
  * expect a reply immediately.
  */
 void run_sec_mod(sec_mod_instance_st *sec_mod_instance,
-		 unsigned int instance_index)
+		 unsigned int sec_mod_instance_index)
 {
 	int e, fd[2], ret;
 	int sfd[2];
 	pid_t pid;
 	const char *p;
+	struct sockaddr_un addr;
+	socklen_t addr_len;
 
 	main_server_st *s = sec_mod_instance->server;
 
 	/* fills sec_mod_instance->socket_file */
 
-	snprintf(sec_mod_instance->socket_file,
-		 sizeof(sec_mod_instance->socket_file), "%s.%d",
-		 secmod_socket_file_name(GETSCONFIG(s)), instance_index);
+	if (sec_mod_instance_addr(secmod_socket_file_name(GETSCONFIG(s)),
+				  sec_mod_instance_index, &addr,
+				  &addr_len) < 0) {
+		mslog(s, NULL, LOG_ERR,
+		      "too long socket-file; cannot create socket: %s",
+		      secmod_socket_file_name(GETSCONFIG(s)));
+		exit(EXIT_FAILURE);
+	}
+	strlcpy(sec_mod_instance->socket_file, addr.sun_path,
+		sizeof(sec_mod_instance->socket_file));
 	mslog(s, NULL, LOG_DEBUG, "created sec-mod socket file (%s)",
 	      sec_mod_instance->socket_file);
 
@@ -907,7 +924,7 @@ void run_sec_mod(sec_mod_instance_st *sec_mod_instance,
 		clear_unneeded_mem(s->vconfig);
 		sec_mod_server(s->main_pool, s->config_pool, s->vconfig, p,
 			       fd[0], sfd[0], sizeof(s->hmac_key), s->hmac_key,
-			       instance_index);
+			       s->sso_key, sec_mod_instance_index);
 		exit(EXIT_SUCCESS);
 	} else if (pid > 0) { /* parent */
 		close(fd[0]);

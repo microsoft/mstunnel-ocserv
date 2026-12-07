@@ -21,9 +21,9 @@
 #ifndef OC_COMMON_CONFIG_H
 #define OC_COMMON_CONFIG_H
 
-#include <config.h>
-#include <vpn.h>
-#include <ipc.pb-c.h>
+#include "config.h"
+#include "vpn.h"
+#include "ipc.pb-c.h"
 
 char *sanitize_config_value(void *pool, const char *value);
 int _add_multi_line_val(void *pool, char ***varname, size_t *num,
@@ -62,6 +62,20 @@ typedef struct pam_cfg_st {
 	int gid_min;
 	bool use_token;
 } pam_cfg_st;
+
+/*
+ * How OpenID Connect users log in, as set with oidc[mode=...]: by
+ * presenting a token they obtained on their own, or through a browser,
+ * with ocserv performing the authorization code flow. A server serves one
+ * or the other.
+ */
+#define OIDC_MODE_BEARER 0
+#define OIDC_MODE_BROWSER 1
+
+typedef struct oidc_cfg_st {
+	char *config;
+	unsigned int mode;
+} oidc_cfg_st;
 
 #define CHECK_TRUE(str)                                                    \
 	((str != NULL &&                                                   \

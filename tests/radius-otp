@@ -42,7 +42,7 @@ eval "${GETPORT}"
 
 if test -z "${IP}";then
 	echo "no IP tool is present"
-	exit 77
+	exit 1
 fi
 
 if test -z "${RADIUSD}";then
@@ -64,6 +64,7 @@ fi
 echo "Testing ocserv and radius (otp authentication)... "
 
 function finish {
+  rm -rf "raddb.$$.tmp"
   echo " * Cleaning up..."
   cleanup_client_server
   test -n "${RADIUSPID}" && kill ${RADIUSPID} >/dev/null 2>&1
@@ -77,10 +78,6 @@ trap finish EXIT
 . `dirname $0`/random-net.sh
 
 # These must match the data/raddb/users:test-class user
-VPNNET=192.168.55.0/24
-VPNADDR=192.168.55.1
-VPNNET6=fc7d:b139:f7ba:5f53:c634:e98e:b777:0/112
-VPNADDR6=fc7d:b139:f7ba:5f53:c634:e98e:b777:1
 OCCTL_SOCKET=./occtl-radius-otp-$$.socket
 
 . `dirname $0`/ns.sh
@@ -88,6 +85,7 @@ OCCTL_SOCKET=./occtl-radius-otp-$$.socket
 ${CMDNS2} ${IP} link set dev lo up
 
 # Run servers
+update_raddb
 ${CMDNS2} ${RADIUSD} -d ${RADDB_DIR}/ -s -xx -l ${RADIUSLOG} &
 RADIUSPID=$!
 

@@ -17,31 +17,26 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
-#include <vpn.h>
+#include "vpn.h"
 #include <ctype.h>
 #include <arpa/inet.h> /* inet_ntop */
-#include "radius.h"
+#include "acct/radius.h"
 #include "auth/common.h"
 
 #include "log.h"
 
 #ifdef HAVE_RADIUS
 
-#ifdef LEGACY_RADIUS
-#include <freeradius-client.h>
-#else
 #include <radcli/radcli.h>
-#endif
 
-#include <sec-mod-acct.h>
+#include "sec-mod-acct.h"
 #include "auth/radius.h"
-#include "acct/radius.h"
 #include "common-config.h"
 
 static void acct_radius_vhost_init(void **_vctx, void *pool, void *additional)
@@ -89,12 +84,13 @@ static void acct_radius_vhost_deinit(void *_vctx)
 		rc_destroy(vctx->rh);
 }
 
-static void append_stats(rc_handle *rh, VALUE_PAIR **send, stats_st *stats)
+static void append_stats(rc_handle *rh, VALUE_PAIR **send, stats_st *stats,
+			 time_t uptime)
 {
 	uint32_t uin, uout;
 
-	if (stats->uptime) {
-		uin = (uint32_t)MIN(stats->uptime, UINT32_MAX);
+	if (uptime) {
+		uin = (uint32_t)MIN(uptime, UINT32_MAX);
 		rc_avpair_add(rh, send, PW_ACCT_SESSION_TIME, &uin, -1, 0);
 	}
 
@@ -156,7 +152,6 @@ static void append_acct_standard(struct radius_vhost_ctx *vctx, rc_handle *rh,
 		}
 	}
 
-#ifndef LEGACY_RADIUS /* bug in freeradius-client */
 	if (ai->ipv6[0] != 0) {
 		struct in6_addr in;
 
@@ -167,7 +162,6 @@ static void append_acct_standard(struct radius_vhost_ctx *vctx, rc_handle *rh,
 			}
 		}
 	}
-#endif
 
 	rc_avpair_add(rh, send, PW_CALLING_STATION_ID, ai->remote_ip, -1, 0);
 	rc_avpair_add(rh, send, PW_ACCT_SESSION_ID, ai->safe_id, -1, 0);
@@ -195,7 +189,7 @@ static void radius_acct_session_stats(void *_vctx, unsigned int auth_method,
 	}
 
 	append_acct_standard(vctx, vctx->rh, ai, &send);
-	append_stats(vctx->rh, &send, stats);
+	append_stats(vctx->rh, &send, stats, ai->uptime);
 
 	ret = rc_aaa(vctx->rh, 0, send, &recvd, NULL, 0, PW_ACCOUNTING_REQUEST);
 
@@ -261,10 +255,60 @@ cleanup:
 	return ret;
 }
 
+static void radius_acct_send_shutdown(rc_handle *rh, VALUE_PAIR *send)
+{
+	SERVER *servers;
+	SEND_DATA data;
+	rc_socket_type socket_type = rc_get_socket_type(rh);
+	rc_type type;
+	uint32_t delay = 0;
+	int result = OK_RC;
+	int ret;
+
+	if (socket_type == RC_SOCKET_TLS || socket_type == RC_SOCKET_DTLS) {
+		servers = rc_conf_srv(rh, "authserver");
+		type = AUTH;
+	} else {
+		servers = rc_conf_srv(rh, "acctserver");
+		type = ACCT;
+	}
+
+	if (servers == NULL || servers->max == 0) {
+		result = ERROR_RC;
+		goto done;
+	}
+
+	if (rc_avpair_add(rh, &send, PW_ACCT_DELAY_TIME, &delay, -1, 0) ==
+	    NULL) {
+		result = ERROR_RC;
+		goto done;
+	}
+
+	memset(&data, 0, sizeof(data));
+	data.send_pairs = send;
+	rc_buildreq(rh, &data, PW_ACCOUNTING_REQUEST, servers->name[0],
+		    servers->port[0], servers->secret[0], 0, 0);
+
+	ret = rc_send_server(rh, &data, NULL, type);
+	if (data.receive_pairs != NULL)
+		rc_avpair_free(data.receive_pairs);
+
+	/* A zero timeout reports TIMEOUT_RC after the packet is sent. */
+	if (ret != OK_RC && ret != TIMEOUT_RC)
+		result = ret;
+
+done:
+	if (result != OK_RC)
+		oc_syslog(LOG_INFO,
+			  "radius-auth: shutdown accounting stop failed: %d",
+			  result);
+}
+
 static void radius_acct_close_session(void *_vctx, unsigned int auth_method,
 				      const common_acct_info_st *ai,
 				      stats_st *stats,
-				      unsigned int discon_reason)
+				      unsigned int discon_reason,
+				      bool server_shutdown)
 {
 	int ret;
 	uint32_t status_type;
@@ -295,7 +339,12 @@ static void radius_acct_close_session(void *_vctx, unsigned int auth_method,
 	rc_avpair_add(vctx->rh, &send, PW_ACCT_TERMINATE_CAUSE, &ret, -1, 0);
 
 	append_acct_standard(vctx, vctx->rh, ai, &send);
-	append_stats(vctx->rh, &send, stats);
+	append_stats(vctx->rh, &send, stats, ai->uptime);
+
+	if (server_shutdown) {
+		radius_acct_send_shutdown(vctx->rh, send);
+		goto cleanup;
+	}
 
 	ret = rc_aaa(vctx->rh, 0, send, &recvd, NULL, 0, PW_ACCOUNTING_REQUEST);
 	if (recvd != NULL)

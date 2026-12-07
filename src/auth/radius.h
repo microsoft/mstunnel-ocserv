@@ -18,19 +18,15 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program.  If not, see <http://www.gnu.org/licenses/>
  */
-#ifndef RADIUS_H
-#define RADIUS_H
+#ifndef OC_AUTH_RADIUS_H
+#define OC_AUTH_RADIUS_H
 
-#include <sec-mod-auth.h>
+#include "sec-mod-auth.h"
 #include "common/common.h"
 
 #ifdef HAVE_RADIUS
 
-#ifdef LEGACY_RADIUS
-#include <freeradius-client.h>
-#else
 #include <radcli/radcli.h>
-#endif
 
 struct radius_vhost_ctx {
 	rc_handle *rh;
@@ -38,9 +34,10 @@ struct radius_vhost_ctx {
 	char group_separator[2]; /* separator used in OU= Class attributes */
 };
 
-struct radius_ctx_st {
+struct radius_st {
 	char username[MAX_USERNAME_SIZE * 2];
 	char user_agent[MAX_AGENT_NAME];
+	char sid[SAFE_ID_SIZE]; /* session id, sent as Acct-Session-Id */
 
 	char *groupnames[MAX_GROUPS];
 	unsigned int groupnames_size;

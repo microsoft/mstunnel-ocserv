@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <time.h>
-#include "common.h"
+#include "common/common.h"
 
 #ifdef HAVE_ORIG_READLINE
 #include <readline/readline.h>
@@ -72,7 +72,8 @@ char *search_for_ip(unsigned int idx, const char *match, int match_size);
 void ip_entries_add(void *pool, const char *ip, unsigned int ip_size);
 void ip_entries_clear(void);
 
-#define DEFAULT_TIMEOUT (10 * 1000)
+/* in seconds, as force_read_timeout() and recv_msg_headers() expect */
+#define DEFAULT_TIMEOUT 10
 #define NO_GROUP "(none)"
 #define NO_USER "(none)"
 
@@ -82,12 +83,7 @@ void ip_entries_clear(void);
 unsigned int need_help(const char *arg);
 unsigned int check_cmd_help(const char *line);
 
-#ifdef HAVE_DBUS
-#include <dbus/dbus.h>
-#define CONN_TYPE struct dbus_ctx
-#else
 #define CONN_TYPE struct unix_ctx
-#endif
 
 CONN_TYPE *conn_init(void *pool, const char *socket_file);
 void conn_close(CONN_TYPE *);

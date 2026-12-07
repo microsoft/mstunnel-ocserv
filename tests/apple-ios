@@ -21,11 +21,11 @@
 SERV="${SERV:-../src/ocserv}"
 srcdir=${srcdir:-.}
 builddir=${builddir:-.}
-VPNNET=172.23.115.0/24
 TMPFILE=ios.$$.tmp
 VERBOSE=1
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
 
 eval "${GETPORT}"
 
@@ -48,7 +48,8 @@ OPENCONNECT="$OPENCONNECT --os=apple-ios"
 echo " * Testing connection with username-password... "
 
 update_config apple-ios.config
-launch_server -d 1 -f -c "${CONFIG}" & PID=$!
+launch_simple_server -d 1 -f -c "${CONFIG}"
+PID=$!
 wait_server $PID
 
 sleep 2

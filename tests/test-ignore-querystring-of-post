@@ -22,13 +22,15 @@ NO_NEED_ROOT=1
 PIDFILE=ocserv-pid.$$.tmp
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
 
 eval "${GETPORT}"
 
 echo "Testing local backend with username-password... "
 
 update_config test1.config
-launch_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG} & PID=$!
+launch_simple_sr_server -d 1 -p ${PIDFILE} -f -c ${CONFIG}
+PID=$!
 wait_server $PID
 
 echo "Connecting to obtain cookie... "

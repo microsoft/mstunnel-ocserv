@@ -49,6 +49,8 @@ unit_tests = {
   'ipv6-prefix':    {'src': ['ipv6-prefix.c'],   'args': ['-DUNDER_TEST'], 'timeout': 30},
   'proxyproto-v1':  {'src': ['proxyproto-v1.c'], 'args': [], 'timeout': 30},
   'proxyproto-v2':  {'src': ['proxyproto-v2.c'], 'args': [], 'timeout': 30},
+  'route-sanity-check': {'src': ['route-sanity-check.c'], 'args': ['-DUNDER_TEST'], 'timeout': 30},
+  'sec-mod-instance': {'src': ['sec-mod-instance.c'], 'args': [], 'timeout': 30},
 }
 
 foreach name, cfg : unit_tests
@@ -60,12 +62,32 @@ foreach name, cfg : unit_tests
   test(name, exe, env: test_env, workdir: test_workdir, timeout: cfg['timeout'])
 endforeach
 
-# cstp-recv needs gnutls
-cstp_recv_exe = executable('cstp-recv', 'cstp-recv.c',
-  dependencies: test_base_deps + [gnutls_dep],
-  include_directories: test_inc,
-)
-test('cstp-recv', cstp_recv_exe, env: test_env, workdir: test_workdir)
+# geo-lookup: occtl's location lookup against databases generated from
+# geo-*.json instead of the system ones, whose contents vary
+python3 = find_program('python3', required: false)
+if maxmind_dep.found() and python3.found()
+  geo_dbs = []
+  foreach db : ['country', 'city']
+    geo_dbs += custom_target('geo-' + db + '.mmdb',
+      input: ['mkmmdb.py', 'geo-' + db + '.json'],
+      output: 'geo-' + db + '.mmdb',
+      command: [python3, '@INPUT@', '@OUTPUT@'],
+      # CI runs meson test --no-rebuild, which skips the test's depends
+      build_by_default: true,
+    )
+  endforeach
+  geo_lookup_exe = executable('geo-lookup',
+    ['geo-lookup.c', files('../src/occtl/maxmind.c')],
+    c_args: [
+      '-DMAXMINDDB_LOCATION_COUNTRY="' + geo_dbs[0].full_path() + '"',
+      '-DMAXMINDDB_LOCATION_CITY="' + geo_dbs[1].full_path() + '"',
+    ],
+    dependencies: [maxmind_dep],
+    include_directories: test_inc,
+  )
+  test('geo-lookup', geo_lookup_exe, depends: geo_dbs,
+    env: test_env, workdir: test_workdir, timeout: 30)
+endif
 
 # config-inherit: exercises vhost config inheritance (#705).
 # Textually includes config.c and its dependencies so that the static
@@ -98,6 +120,11 @@ if oidc_enabled
     dependencies: test_base_deps + [cjose_dep, jansson_dep],
     include_directories: test_inc,
   )
+  # stands in for a client of the external browser mode
+  executable('oidc-strap-client', 'oidc-strap-client.c',
+    dependencies: test_base_deps + [gnutls_dep],
+    include_directories: test_inc,
+  )
 endif
 
 # --------------------------------------------------------------------------
@@ -112,6 +139,10 @@ always_scripts = [
   'test-http-limits',
   'test-http-smuggling',
   'test-cookie-sid-overflow',
+  'test-select-group-length-warning',
+  'test-vhost-name-length',
+  'test-vhost-select-group',
+  'test-occtl-local',
 ]
 
 foreach s : always_scripts
@@ -121,6 +152,21 @@ foreach s : always_scripts
     workdir: test_workdir,
   )
 endforeach
+
+# --------------------------------------------------------------------------
+# Doc build regression tests – only meaningful when ronn(-ng) generates the
+# manpage (see doc/meson.build)
+# --------------------------------------------------------------------------
+
+if ronn.found()
+  test('test-manpage-configfile', find_program('test-manpage-configfile'),
+    args:    [ocserv8_manpage.full_path()],
+    depends: [ocserv8_manpage],
+    env:     test_env,
+    timeout: 30,
+    workdir: test_workdir,
+  )
+endif
 
 # --------------------------------------------------------------------------
 # Shell script tests – require cwrap
@@ -147,7 +193,8 @@ if have_cwrap
     'haproxy-proxyproto', 'haproxy-proxyproto-v1',
     'drain-server', 'drain-server-fail',
     'test-ignore-querystring-of-post',
-    'test-group-cert', 'test-fork', 'test-pass-svc', 'test-cert-svc',
+    'test-group-cert', 'test-group-cert-autoselect',
+    'test-fork', 'test-pass-svc', 'test-cert-svc',
     'test-secmod-kill', 'test-syslog-facility',
   ]
 
@@ -245,11 +292,24 @@ if oidc_enabled
     timeout:      180,
     workdir:      test_workdir,
   )
+  test('test-oidc-code-flow', find_program('test-oidc-code-flow'),
+    env:          test_env,
+    timeout:      180,
+    workdir:      test_workdir,
+    priority:     0,
+  )
+  test('test-oidc-routes', find_program('test-oidc-routes'),
+    env:          test_env,
+    timeout:      60,
+    workdir:      test_workdir,
+    priority:     0,
+  )
 endif
 
 # tun tests (require /dev/net/tun)
 if get_option('tun-tests')
-  foreach s : ['no-route-default', 'no-route-group']
+  foreach s : ['no-route-default', 'no-route-group', 'test-route-default',
+               'test-fw-env-routes']
     test(s, find_program(s),
       env:     test_env,
       timeout: 180,
@@ -267,7 +327,18 @@ endif
 # --------------------------------------------------------------------------
 
 if get_option('root-tests')
-  foreach s : ['test-fw-script', 'fw-ocserv', 'fw-ocserv-ports-routes']
+  # mptcp-shim: LD_PRELOAD library used by test-listen-mptcp to make
+  # openconnect connect with Multipath TCP.
+  if cc.has_header_symbol('netinet/in.h', 'IPPROTO_MPTCP')
+    mptcp_shim = shared_library('mptcp-shim', 'mptcp-shim.c',
+      dependencies: [cc.find_library('dl', required: false)],
+      install: false,
+    )
+    test_env.set('MPTCP_SHIM', mptcp_shim.full_path())
+  endif
+
+  foreach s : ['test-fw-script', 'fw-ocserv', 'fw-ocserv-ports-routes',
+               'fw-ocserv-group-default']
     test(s, find_program(s),
       env:     test_env,
       timeout: 300,
@@ -280,25 +351,26 @@ if get_option('root-tests')
     'haproxy-connect', 'test-iroute', 'test-multi-cookie',
     'test-pass-script', 'idle-timeout', 'idle-timeout-icmpv6', 'test-year-2038',
     'test-cookie-timeout', 'test-cookie-timeout-2',
-    'test-explicit-ip', 'test-cookie-invalidation',
+    'test-cookie-sec-mod-instance',
+    'test-explicit-ip', 'test-ipv4-p2p', 'test-ipv6-p2p',
+    'test-cookie-invalidation',
     'test-user-config', 'test-append-routes', 'test-ban',
     'multiple-routes', 'json', 'test-udp-listen-host',
     'test-max-same-1', 'test-vhost-udp-port-inheritance',
     'apple-ios', 'ipv6-iface', 'test-no-udp',
-    'test-cstp-send-hang', 'test-mtu-connect',
+    'test-cstp-send-hang', 'test-cstp-burst', 'test-mtu-connect',
     'disconnect-user', 'disconnect-user2', 'terminate-commands',
     'ping-leases', 'test-ban-local', 'test-client-bypass-protocol',
     'ipv6-small-net', 'test-camouflage', 'test-camouflage-norealm',
-    'vhost-traffic', 'defvhost-traffic', 'session-timeout',
+    'vhost-traffic', 'defvhost-traffic',
     'test-occtl', 'test-occtl-commands', 'no-ipv6-ocv3',
-    # cipher / traffic tests
-    'traffic', 'bandwidth', 'lz4-compression', 'lzs-compression',
-    'aes256-cipher', 'aes128-cipher',
-    'oc-aes256-gcm-cipher', 'oc-aes128-gcm-cipher',
-    'ac-aes128-gcm-cipher', 'ac-aes256-gcm-cipher',
-    'no-dtls-cipher', 'psk-negotiate', 'psk-negotiate-match',
     'test-config-per-group', 'test-config-per-group-url-pass',
     'test-config-per-group-url-cert', 'test-multiple-client-ip',
+    'terminate-user-multi-secmod', 'test-occtl-fd-inherit',
+    'test-rekey-tls13', 'test-rekey-tls12', 'test-listen-mptcp',
+    'test-listen-mptcp-fallback', 'test-listen-families',
+    'test-dtls-error-fallback', 'test-dtls-port-change',
+    'test-dtls-rehandshake',
   ]
 
   foreach s : root_scripts
@@ -306,6 +378,29 @@ if get_option('root-tests')
       env:     test_env,
       timeout: 300,
       workdir: test_workdir,
+    )
+  endforeach
+
+  # iperf3-heavy tests: each spawns many worker processes under load.
+  # Under ASAN, concurrent execution exhausts per-process shadow memory and
+  # triggers a worker-crash / reconnect storm.  Serialise them when
+  # -Dserial-heavy-tests=true is set (used by the ASAN CI job).
+  heavy_root_scripts = [
+    'session-timeout',
+    'traffic', 'bandwidth', 'lz4-compression', 'lzs-compression',
+    'aes256-cipher', 'aes128-cipher',
+    'oc-aes256-gcm-cipher', 'oc-aes128-gcm-cipher',
+    'ac-aes128-gcm-cipher', 'ac-aes256-gcm-cipher',
+    'no-dtls-cipher', 'psk-negotiate', 'psk-negotiate-match',
+  ]
+
+  _heavy_parallel = not get_option('serial-heavy-tests')
+  foreach s : heavy_root_scripts
+    test(s, find_program(s),
+      env:         test_env,
+      timeout:     300,
+      workdir:     test_workdir,
+      is_parallel: _heavy_parallel,
     )
   endforeach
 
@@ -329,7 +424,7 @@ if get_option('root-tests')
   if radcli_dep.found()
     foreach s : ['radius', 'radius-group', 'radius-multi-group',
                  'radius-multi-group-comma', 'radius-otp', 'radius-config',
-                 'radius-ipv6-prefix']
+                 'radius-ipv6-prefix', 'radius-reconnect-acct']
       test(s, find_program(s),
         env:     test_env,
         timeout: 300,

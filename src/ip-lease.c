@@ -15,16 +15,16 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <stdbool.h>
 
 #include <stdio.h>
 
-#include <ip-lease.h>
-#include <main.h>
-#include <ip-util.h>
+#include "ip-lease.h"
+#include "main.h"
+#include "ip-util.h"
 #include <gnutls/crypto.h>
-#include <icmp-ping.h>
+#include "icmp-ping.h"
 #include <arpa/inet.h>
 
 static void ip_from_seed(uint8_t *seed, unsigned int seed_size, void *ip,
@@ -164,6 +164,13 @@ static int is_ipv6_ok(main_server_st *s, struct sockaddr_storage *ip,
 	return 1;
 }
 
+/* RFC 3021: /31 networks are point-to-point links with no reserved
+ * network or broadcast address */
+static bool is_ipv4_p2p_mask(struct sockaddr_storage *mask)
+{
+	return SA_IN_P(mask)->s_addr == htonl(0xfffffffe);
+}
+
 static int is_ipv4_ok(main_server_st *s, struct sockaddr_storage *ip,
 		      struct sockaddr_storage *net,
 		      struct sockaddr_storage *mask)
@@ -176,10 +183,15 @@ static int is_ipv4_ok(main_server_st *s, struct sockaddr_storage *ip,
 		SA_IN_U8_P(&broadcast)[i] |= ~(SA_IN_U8_P(mask)[i]);
 	}
 
-	if (ip_lease_exists(s, ip, sizeof(struct sockaddr_in)) != 0 ||
-	    ip_cmp(ip, net) == 0 || ip_cmp(ip, &broadcast) == 0) {
+	if (ip_lease_exists(s, ip, sizeof(struct sockaddr_in)) != 0) {
 		return 0;
 	}
+
+	if (!is_ipv4_p2p_mask(mask) &&
+	    (ip_cmp(ip, net) == 0 || ip_cmp(ip, &broadcast) == 0)) {
+		return 0;
+	}
+
 	return 1;
 }
 
@@ -260,10 +272,11 @@ static int get_ipv4_lease(main_server_st *s, struct proc_st *proc)
 			goto fail;
 		}
 
-		/* LIP = network address + 1 */
+		/* LIP = network address + 1, except for /31 networks (RFC 3021) */
 		memcpy(&proc->ipv4->lip, &network, sizeof(struct sockaddr_in));
 		proc->ipv4->lip_len = sizeof(struct sockaddr_in);
-		SA_IN_U8_P(&proc->ipv4->lip)[3] |= 1;
+		if (!is_ipv4_p2p_mask(&mask))
+			SA_IN_U8_P(&proc->ipv4->lip)[3] |= 1;
 
 		if (ip_cmp(&proc->ipv4->lip, &proc->ipv4->rip) == 0) {
 			mslog(s, NULL, LOG_ERR,
@@ -344,10 +357,11 @@ static int get_ipv4_lease(main_server_st *s, struct proc_st *proc)
 
 		memcpy(&proc->ipv4->sig, &rnd, sizeof(struct sockaddr_in));
 
-		/* LIP = network address + 1 */
+		/* LIP = network address + 1, except for /31 networks (RFC 3021) */
 		memcpy(&proc->ipv4->lip, &network, sizeof(struct sockaddr_in));
 		proc->ipv4->lip_len = sizeof(struct sockaddr_in);
-		SA_IN_U8_P(&proc->ipv4->lip)[3] |= 1;
+		if (!is_ipv4_p2p_mask(&mask))
+			SA_IN_U8_P(&proc->ipv4->lip)[3] |= 1;
 
 		if (memcmp(SA_IN_U8_P(&proc->ipv4->lip),
 			   SA_IN_U8_P(&proc->ipv4->rip),
@@ -425,9 +439,7 @@ static int get_ipv6_lease(main_server_st *s, struct proc_st *proc)
 	if (proc->ipv6 == NULL)
 		return ERR_MEM;
 
-	/* LIP = network address + 1 */
 	memcpy(&proc->ipv6->lip, &network, sizeof(struct sockaddr_in6));
-	SA_IN6_U8_P(&proc->ipv6->lip)[15] |= 1;
 
 	proc->ipv6->lip_len = sizeof(struct sockaddr_in6);
 
@@ -546,7 +558,7 @@ static int get_ipv6_lease(main_server_st *s, struct proc_st *proc)
 		      human_addr((void *)&proc->ipv6->rip, proc->ipv6->rip_len,
 				 buf, sizeof(buf)));
 
-		if (proc->ipv6->prefix != 128 ||
+		if (subnet_prefix != 128 ||
 		    icmp_ping6(s, (void *)&proc->ipv6->rip) == 0)
 			break;
 	} while (1);

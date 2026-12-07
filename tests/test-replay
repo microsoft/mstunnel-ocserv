@@ -22,6 +22,7 @@ SERV="${SERV:-../src/ocserv}"
 srcdir=${srcdir:-.}
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
 
 eval "${GETPORT}"
 
@@ -57,7 +58,8 @@ trap finish EXIT
 $TCPDUMP -c 1 -n -i lo "udp and port $PORT" -w $TCPDUMP_FILE > tcpdump.log  2>&1 &
 
 update_config test-max-same-1.config
-launch_server -d 9999 -f -c ${CONFIG} & PID=$!
+launch_simple_server -d 9999 -f -c ${CONFIG}
+PID=$!
 wait_server $PID
 
 echo "Connecting to obtain cookie... "
@@ -84,7 +86,7 @@ echo $DTLS_HELLO | xxd -r -p | nc -w 1 -u localhost $PORT > /dev/null
 
 sleep 5
 
-ping -c 4 192.168.1.1 || fail $PID Tunnel was broken
+ping -c 4 ${VPNNET_BASE}.1 || fail $PID Tunnel was broken
 
 
 exit 0

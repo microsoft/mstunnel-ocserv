@@ -18,7 +18,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
@@ -39,9 +39,9 @@
 #include <sys/socket.h>
 #include <net/if.h>
 
-#include <vpn.h>
-#include <worker.h>
-#include <tlslib.h>
+#include "vpn.h"
+#include "worker.h"
+#include "tlslib.h"
 
 #ifdef HAVE_SIGALTSTACK
 #include <signal.h>
@@ -55,9 +55,11 @@ static unsigned int recv_from_new_fd(struct worker_st *ws, struct dtls_st *dtls,
 	int saved_fd, ret;
 	UdpFdMsg *saved_tmsg;
 
-	/* don't bother with anything if we are on uninitialized state */
-	if (dtls->dtls_session == NULL || dtls->udp_state != UP_ACTIVE)
-		return 1;
+	/* a record that is not a ClientHello can only continue an
+	 * established session (REQ-WORKER-NET-007) */
+	if (dtls->dtls_session == NULL ||
+	    (dtls->udp_state != UP_ACTIVE && dtls->udp_state != UP_INACTIVE))
+		return 0;
 
 	saved_fd = dtls->dtls_tptr.fd;
 	saved_tmsg = dtls->dtls_tptr.msg;
@@ -119,7 +121,7 @@ int handle_commands_from_main(struct worker_st *ws)
 		unsigned int has_hello = 1;
 
 		if (DTLS_ACTIVE(ws)->udp_state != UP_WAIT_FD) {
-			oclog(ws, LOG_DEBUG, "received another a UDP fd!");
+			oclog(ws, LOG_DEBUG, "received another UDP fd!");
 		}
 
 		tmsg = udp_fd_msg__unpack(NULL, length, ws->buffer);
@@ -159,13 +161,7 @@ int handle_commands_from_main(struct worker_st *ws)
 			      ws->dtls_active_session ^ 1);
 		}
 
-		if (dtls->dtls_tptr.fd != -1)
-			close(dtls->dtls_tptr.fd);
-		if (dtls->dtls_tptr.msg != NULL)
-			udp_fd_msg__free_unpacked(dtls->dtls_tptr.msg, NULL);
-
-		dtls->dtls_tptr.msg = tmsg;
-		dtls->dtls_tptr.fd = fd;
+		dtls_set_socket(dtls, fd, tmsg);
 
 		if (WSRCONFIG(ws)->try_mtu == 0)
 			set_mtu_disc(fd, ws->proto, 0);
@@ -223,25 +219,31 @@ int complete_vpn_info(worker_st *ws, struct vpn_st *vinfo)
 	return 0;
 }
 
+/* The kernel refuses a signal stack that cannot hold the signal frame of the
+ * CPU, which with AMX state exceeds the constant 8 KiB SIGSTKSZ of musl.
+ */
+#define MIN_SIGNAL_STACK_SIZE (64 * 1024)
+
 void ocsigaltstack(struct worker_st *ws)
 {
 #if defined(HAVE_SIGALTSTACK) && defined(HAVE_POSIX_MEMALIGN)
+	size_t size = MAX((size_t)SIGSTKSZ, MIN_SIGNAL_STACK_SIZE);
 	stack_t ss;
 	int e;
 
 	/* setup the stack for signal handlers */
-	if (posix_memalign((void **)&ss.ss_sp, getpagesize(), SIGSTKSZ) != 0) {
+	if (posix_memalign((void **)&ss.ss_sp, getpagesize(), size) != 0) {
 		oclog(ws, LOG_ERR,
 		      "could not allocate memory for signal stack");
 		exit(EXIT_FAILURE);
 	}
-	if (mprotect(ss.ss_sp, SIGSTKSZ, PROT_READ | PROT_WRITE) == -1) {
+	if (mprotect(ss.ss_sp, size, PROT_READ | PROT_WRITE) == -1) {
 		e = errno;
 		free(ss.ss_sp);
 		oclog(ws, LOG_ERR, "mprotect: %s", strerror(e));
 		exit(EXIT_FAILURE);
 	}
-	ss.ss_size = SIGSTKSZ;
+	ss.ss_size = size;
 	ss.ss_flags = 0;
 	if (sigaltstack(&ss, NULL) == -1) {
 		e = errno;

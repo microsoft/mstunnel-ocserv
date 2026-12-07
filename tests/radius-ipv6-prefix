@@ -43,7 +43,7 @@ eval "${GETPORT}"
 
 if test -z "${IP}";then
 	echo "no IP tool is present"
-	exit 77
+	exit 1
 fi
 
 if test -z "${RADIUSD}";then
@@ -59,6 +59,7 @@ fi
 echo "Testing that RADIUS Framed-IPv6-Prefix routes are applied to the session..."
 
 function finish {
+  rm -rf "raddb.$$.tmp"
   echo " * Cleaning up..."
   cleanup_client_server
   test -n "${RADIUSPID}" && kill ${RADIUSPID} >/dev/null 2>&1
@@ -72,11 +73,7 @@ trap finish EXIT
 . `dirname $0`/random-net.sh
 
 # These addresses must match the raddb/users entry for test-ipv6prefix
-VPNNET=192.168.66.0/24
-VPNADDR=192.168.66.1
-CLIVPNADDR=192.168.66.194
-VPNNET6=fd91:6d14:7241:dc6a::/112
-VPNADDR6=fd91:6d14:7241:dc6a::1
+CLIVPNADDR=${VPNNET_BASE}.194
 OCCTL_SOCKET=./occtl-radius-ipv6-prefix-$$.socket
 
 . `dirname $0`/ns.sh
@@ -85,6 +82,7 @@ ${CMDNS2} ${IP} link set dev lo up
 
 # Run servers
 rm -f ${RADIUSLOG}
+update_raddb
 ${CMDNS2} ${RADIUSD} -d ${RADDB_DIR}/ -s -xx -l ${RADIUSLOG} &
 RADIUSPID=$!
 
@@ -112,7 +110,7 @@ fi
 sleep 3
 
 # Verify the IPv6 prefix route from RADIUS Framed-IPv6-Prefix appears in session
-MATCH="fd00:abcd:ef00::/48"
+MATCH="2001:db8:abcd::/48"
 ${OCCTL} -s ${OCCTL_SOCKET} show user ${USERNAME} >${OUTFILE} 2>&1
 grep "${MATCH}" ${OUTFILE}
 if test $? != 0;then

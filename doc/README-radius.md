@@ -2,9 +2,7 @@ Using Radius with ocserv
 ========================
 
 For radius support the [radcli library](http://radcli.github.io/radcli/)
-is required. The minimum requirement is version 1.2.0. Alternatively
-the freeradius-client library can be used (1.1.7 is the minimum
-requirement), but not all radius features may be available.
+is required. The minimum requirement is version 1.2.0.
 
 radcli uses a configuration file to setup the
 server configuration. That is typically found at:
@@ -65,6 +63,24 @@ Note that the accounting session is reported as terminated as soon as
 possible when the user disconnects explicitly. When the disconnection
 is due to timeout or other network reasons, the users have their connection
 remain valid until the `cookie-timeout` value expires.
+When sec-mod terminates, shutdown never waits for individual RADIUS responses.
+With radcli, it sends a best-effort Accounting Stop for every open session to
+the first configured RADIUS server only.
+An existing terminate cause for the current connection is preserved; a
+successful reconnect clears the cause from the previous connection. Sessions
+without a current cause use `Lost-Service` for server shutdown.
+
+The `Acct-Session-Time` reported is the wall-clock lifetime of the logical
+session: the time from the initial authentication to the last activity of
+the session. A single logical session spans all reconnections performed
+under the same cookie (e.g. roaming, DTLS rekey, or a brief link loss), so
+an idle gap between such reconnections is included in `Acct-Session-Time`.
+The value is bounded by `session-timeout` (the session is torn down once it
+is reached), and any idle gap that can be folded in is bounded by
+`cookie-timeout`, after which a fresh authentication starts a new accounting
+session. If a disconnected session remains retained until server shutdown, its
+final Stop keeps the duration captured at disconnect and does not include the
+subsequent cookie-retention interval.
 
 
 Dictionary

@@ -21,8 +21,8 @@
 #ifndef OC_SEC_MOD_ACCT_H
 #define OC_SEC_MOD_ACCT_H
 
-#include <main.h>
-#include <sec-mod-auth.h>
+#include "main.h"
+#include "sec-mod-auth.h"
 
 typedef struct acct_mod_st {
 	unsigned int type; /* ACCT_TYPE_ */
@@ -39,10 +39,11 @@ typedef struct acct_mod_st {
 		void *vctx, unsigned int auth_method,
 		const common_acct_info_st *ai,
 		struct stats_st *stats); /* optional, may be null */
-	void (*close_session)(
-		void *vctx, unsigned int auth_method,
-		const common_acct_info_st *ai, struct stats_st *stats,
-		unsigned discon_reason /*REASON_*/); /* optional may be null */
+	void (*close_session)(void *vctx, unsigned int auth_method,
+			      const common_acct_info_st *ai,
+			      struct stats_st *stats,
+			      unsigned discon_reason /*REASON_*/,
+			      bool server_shutdown); /* optional may be null */
 } acct_mod_st;
 
 /* The accounting messages exchanged with the worker thread are shown in ipc.proto.

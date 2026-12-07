@@ -26,6 +26,7 @@ SECRETURL="/?mysecretkey"
 SERVERCERT="pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8="
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
 
 eval "${GETPORT}"
 
@@ -33,7 +34,8 @@ echo "Testing connection to the server with camouflage enabled"
 
 update_config test-camouflage.config
 
-launch_server -d 1 -f -c ${CONFIG} & PID=$!
+launch_simple_server -d 1 -f -c ${CONFIG}
+PID=$!
 wait_server ${PID}
 
 echo "Checking with CURL that server returns us HTTP 401 for GET"
@@ -48,6 +50,20 @@ echo "Checking with CURL that server returns us HTTP 403 for POST"
 http_result=$(curl -X POST -F 'test=test' --insecure https://localhost:${PORT} --output /dev/null --silent --write-out "%{http_code}")
 if [ "${http_result}" != "401" ]; then
     fail ${PID} "Server returned ${http_result} instead of 401 for POST"
+fi
+echo "OK"
+
+echo "Checking that the secret is accepted ahead of other parameters"
+http_result=$(curl --insecure "https://localhost:${PORT}${SECRETURL}&state=x" --output /dev/null --silent --write-out "%{http_code}")
+if [ "${http_result}" = "401" ]; then
+	fail ${PID} "Server rejected a URL carrying the secret first"
+fi
+echo "OK"
+
+echo "Checking that a secret with trailing characters is rejected"
+http_result=$(curl --insecure "https://localhost:${PORT}${SECRETURL}extra" --output /dev/null --silent --write-out "%{http_code}")
+if [ "${http_result}" != "401" ]; then
+	fail ${PID} "Server accepted a secret with trailing characters"
 fi
 echo "OK"
 

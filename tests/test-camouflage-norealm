@@ -26,6 +26,7 @@ SECRETURL="/?mysecretkey"
 SERVERCERT="pin-sha256:xp3scfzy3rOQsv9NcOve/8YVVv+pHr4qNCXEXrNl5s8="
 
 . `dirname $0`/common.sh
+. `dirname $0`/random-vpnnet.sh
 
 eval "${GETPORT}"
 
@@ -33,7 +34,8 @@ echo "Testing connection to the server with camouflage enabled"
 
 update_config test-camouflage-norealm.config
 
-launch_server -d 1 -f -c ${CONFIG} & PID=$!
+launch_simple_server -d 1 -f -c ${CONFIG}
+PID=$!
 wait_server ${PID}
 
 # Most of the logic is tested in 'test-camouflage' test,

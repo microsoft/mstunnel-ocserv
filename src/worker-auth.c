@@ -18,9 +18,9 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
-#include <common-config.h>
-#include <http-auth.h>
+#include "config.h"
+#include "common-config.h"
+#include "http-auth.h"
 
 #include <gnutls/gnutls.h>
 #include <gnutls/crypto.h>
@@ -35,15 +35,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <limits.h>
-#include <ipc.pb-c.h>
-#include <base64-helper.h>
+#include "ipc.pb-c.h"
+#include "common/base64-helper.h"
 
-#include <vpn.h>
+#include "vpn.h"
 #include "html.h"
-#include <worker.h>
-#include <worker-tun.h>
-#include <common.h>
-#include <tlslib.h>
+#include "worker.h"
+#include "worker-tun.h"
+#include "common/common.h"
+#include "tlslib.h"
 
 #include <llhttp.h>
 
@@ -157,21 +157,18 @@ int ws_switch_auth_to_next(struct worker_st *ws)
 	return 0;
 }
 
+static const char *group_display_name(const SelectGroup *group)
+{
+	return group->label != NULL ? group->label : group->name;
+}
+
 static int append_group_idx(worker_st *ws, str_st *str, unsigned int i)
 {
 	char temp[128];
-	const char *name;
-	const char *value;
-
-	value = WSRCONFIG(ws)->group_list[i];
-	if (WSRCONFIG(ws)->friendly_group_list != NULL &&
-	    WSRCONFIG(ws)->friendly_group_list[i] != NULL)
-		name = WSRCONFIG(ws)->friendly_group_list[i];
-	else
-		name = WSRCONFIG(ws)->group_list[i];
+	const SelectGroup *group = WSRCONFIG(ws)->select_groups[i];
 
 	snprintf(temp, sizeof(temp), "<option value=\"%s\">%s</option>\n",
-		 value, name);
+		 group->name, group_display_name(group));
 	if (str_append_str(str, temp) < 0)
 		return -1;
 
@@ -182,25 +179,20 @@ static int append_group_str(worker_st *ws, str_st *str, const char *group)
 {
 	char temp[256];
 	const char *name;
-	const char *value;
 	unsigned int i;
 
-	value = name = group;
+	name = group;
 
-	if (WSRCONFIG(ws)->friendly_group_list) {
-		for (i = 0; i < WSRCONFIG(ws)->n_group_list; i++) {
-			if (strcmp(WSRCONFIG(ws)->group_list[i], group) == 0) {
-				if (WSRCONFIG(ws)->friendly_group_list[i] !=
-				    NULL)
-					name = WSRCONFIG(ws)
-						       ->friendly_group_list[i];
-				break;
-			}
+	for (i = 0; i < WSRCONFIG(ws)->n_select_groups; i++) {
+		if (strcmp(WSRCONFIG(ws)->select_groups[i]->name, group) == 0) {
+			name = group_display_name(
+				WSRCONFIG(ws)->select_groups[i]);
+			break;
 		}
 	}
 
 	snprintf(temp, sizeof(temp), "<option value=\"%s\">%s</option>\n",
-		 value, name);
+		 group, name);
 	if (str_append_str(str, temp) < 0)
 		return -1;
 
@@ -215,29 +207,153 @@ static int resolve_selected_group(worker_st *ws, const char *group,
 	if (group == NULL || group[0] == 0)
 		return 0;
 
-	if (WSRCONFIG(ws)->n_group_list == 0) {
+	if (WSRCONFIG(ws)->n_select_groups == 0) {
 		strlcpy(resolved, group, resolved_size);
 		return 1;
 	}
 
-	for (i = 0; i < WSRCONFIG(ws)->n_group_list; i++) {
-		if (strcmp(WSRCONFIG(ws)->group_list[i], group) == 0) {
-			strlcpy(resolved, WSRCONFIG(ws)->group_list[i],
-				resolved_size);
-			return 1;
-		}
+	for (i = 0; i < WSRCONFIG(ws)->n_select_groups; i++) {
+		const SelectGroup *entry = WSRCONFIG(ws)->select_groups[i];
 
-		if (WSRCONFIG(ws)->friendly_group_list != NULL &&
-		    WSRCONFIG(ws)->friendly_group_list[i] != NULL &&
-		    strcmp(WSRCONFIG(ws)->friendly_group_list[i], group) == 0) {
-			strlcpy(resolved, WSRCONFIG(ws)->group_list[i],
-				resolved_size);
+		if (strcmp(entry->name, group) == 0 ||
+		    (entry->label != NULL &&
+		     strcmp(entry->label, group) == 0)) {
+			strlcpy(resolved, entry->name, resolved_size);
 			return 1;
 		}
 	}
 
 	return 0;
 }
+
+/* If the client did not request a group, but the certificate carries
+ * exactly one group eligible for selection, select it directly into
+ * ws->groupname instead of prompting the client to pick one (#692).
+ *
+ * A certificate group is eligible if no select-group list is configured,
+ * or if it is one of the configured select-group entries. Returns 1 and
+ * sets ws->groupname if exactly one eligible group was found, otherwise
+ * returns 0 and leaves ws->groupname untouched.
+ */
+static int auto_select_cert_group(worker_st *ws)
+{
+	unsigned int i, j;
+	const char *candidate = NULL;
+
+	for (i = 0; i < ws->cert_groups_size; i++) {
+		if (WSRCONFIG(ws)->n_select_groups > 0) {
+			unsigned int found = 0;
+
+			for (j = 0; j < WSRCONFIG(ws)->n_select_groups; j++) {
+				if (strcmp(ws->cert_groups[i],
+					   WSRCONFIG(ws)
+						   ->select_groups[j]
+						   ->name) == 0) {
+					found = 1;
+					break;
+				}
+			}
+
+			if (!found)
+				continue;
+		}
+
+		if (candidate != NULL &&
+		    strcmp(candidate, ws->cert_groups[i]) != 0)
+			return 0;
+
+		candidate = ws->cert_groups[i];
+	}
+
+	if (candidate == NULL)
+		return 0;
+
+	strlcpy(ws->groupname, candidate, sizeof(ws->groupname));
+	return 1;
+}
+
+#ifdef SUPPORT_OIDC_AUTH
+/*
+ * Escape the characters which cannot appear in XML character data. Only
+ * ampersand and the angle brackets matter for a URL.
+ */
+static char *xml_escape(void *pool, const char *str)
+{
+	const char *p;
+	char *out;
+	size_t len = 0;
+
+	for (p = str; *p != 0; p++) {
+		switch (*p) {
+		case '&':
+			len += sizeof("&amp;") - 1;
+			break;
+		case '<':
+			len += sizeof("&lt;") - 1;
+			break;
+		case '>':
+			len += sizeof("&gt;") - 1;
+			break;
+		default:
+			len++;
+		}
+	}
+
+	out = talloc_size(pool, len + 1);
+	if (out == NULL)
+		return NULL;
+
+	len = 0;
+	for (p = str; *p != 0; p++) {
+		switch (*p) {
+		case '&':
+			memcpy(out + len, "&amp;", sizeof("&amp;") - 1);
+			len += sizeof("&amp;") - 1;
+			break;
+		case '<':
+			memcpy(out + len, "&lt;", sizeof("&lt;") - 1);
+			len += sizeof("&lt;") - 1;
+			break;
+		case '>':
+			memcpy(out + len, "&gt;", sizeof("&gt;") - 1);
+			len += sizeof("&gt;") - 1;
+			break;
+		default:
+			out[len++] = *p;
+		}
+	}
+	out[len] = 0;
+
+	return out;
+}
+#endif
+
+#ifdef SUPPORT_OIDC_AUTH
+/*
+ * Whether to serve the login form of the browser login. It takes both the
+ * administrator and the client: the browser login must be configured
+ * (oidc[mode=browser]), and the client must announce single-sign-on-v2 and
+ * present no bearer token. A client which presents one, as the Intune
+ * client does, is handled as a bearer token client whatever it announces,
+ * and refused unless the mode is bearer.
+ */
+static bool oidc_wants_browser_login(worker_st *ws)
+{
+	if (!(ws->selected_auth->type & AUTH_TYPE_OIDC) ||
+	    !oidc_browser_login_enabled(ws))
+		return false;
+
+	if (ws->req.authorization != NULL &&
+	    ws->req.authorization_size >= sizeof(HTTP_AUTH_BEARER_SCHEME) - 1 &&
+	    strncasecmp(ws->req.authorization, HTTP_AUTH_BEARER_SCHEME,
+			sizeof(HTTP_AUTH_BEARER_SCHEME) - 1) == 0)
+		return false;
+
+	return ws->req.body != NULL && ws->req.body_length > 0 &&
+	       memmem(ws->req.body, ws->req.body_length, "single-sign-on-v2",
+		      sizeof("single-sign-on-v2") - 1) != NULL;
+}
+#endif
 
 int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		      unsigned int pcounter)
@@ -251,6 +367,124 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 	const bool is_health_request =
 		ws->req.user_agent_type == AGENT_UNKNOWN &&
 		strcmp(ws->req.url, "/") == 0;
+
+#ifdef SUPPORT_OIDC_AUTH
+	/*
+	 * Clients which announce the single-sign-on-v2 capability can complete
+	 * the login in a browser; hand them the authorization request to open
+	 * and the page which signals that the browser leg has finished.
+	 */
+	if (oidc_wants_browser_login(ws)) {
+		const char *host = ws->req.full_hostname[0] ?
+					   ws->req.full_hostname :
+					   ws->our_ip_str;
+		const char *secret = "";
+		char *secret_param = NULL;
+		char *login_url;
+		char *escaped_url;
+		const char *browser_mode = "";
+		unsigned int external_browser = 0;
+
+		/*
+		 * With camouflage enabled the browser is redirected to the
+		 * final page with the secret, and the final URL named here
+		 * carries it too. The clients compare the page they loaded with
+		 * this URL differently: the iOS one needs the same URL, query
+		 * included, while the Android one drops the query of the loaded
+		 * page first and would never see the login complete. So only
+		 * the Android client is given the URL without the secret.
+		 */
+		if (WSRCONFIG(ws)->camouflage &&
+		    WSRCONFIG(ws)->camouflage_secret != NULL &&
+		    strncasecmp(ws->req.devplatform, "android", 7) != 0) {
+			secret_param = talloc_asprintf(
+				ws, "?%s", WSRCONFIG(ws)->camouflage_secret);
+			if (secret_param == NULL)
+				return -1;
+			secret = secret_param;
+		}
+
+		/*
+		 * A client which can drive a browser of its own is told to do
+		 * so; the token then comes back through its local listener
+		 * rather than through a cookie. The Cisco mobile clients
+		 * announce the capability as well but do not listen for the
+		 * token, so they are kept on the embedded browser.
+		 */
+		if (!ws->req.is_mobile &&
+		    memmem(ws->req.body, ws->req.body_length,
+			   "single-sign-on-external-browser",
+			   sizeof("single-sign-on-external-browser") - 1) !=
+			    NULL) {
+			browser_mode =
+				"<sso-v2-browser-mode>external</sso-v2-browser-mode>\n";
+			external_browser = 1;
+		}
+
+		/*
+		 * When sec-mod refuses to start the login, as when the limits
+		 * on pending requests are reached, refuse the client with a
+		 * 401 rather than drop the connection.
+		 */
+		login_url = oidc_get_login_url(ws, external_browser);
+		if (login_url == NULL) {
+			talloc_free(secret_param);
+			return bearer_auth_handler(ws, http_ver);
+		}
+
+		escaped_url = xml_escape(ws, login_url);
+		talloc_free(login_url);
+		if (escaped_url == NULL) {
+			talloc_free(secret_param);
+			return -1;
+		}
+
+		str_init(&str, ws);
+		ret = str_append_printf(
+			&str,
+			"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			"<config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\">\n"
+			"<auth id=\"main\">\n"
+			"<title>Login</title>\n"
+			"<message>Complete authentication in the browser</message>\n"
+			"%s"
+			"<sso-v2-login>%s</sso-v2-login>\n"
+			"<sso-v2-login-final>https://%s/+CSCOE+/saml_ac_login.html%s</sso-v2-login-final>\n"
+			"<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name>\n"
+			"<sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>\n"
+			"<form><input type=\"sso\" name=\"sso-token\"/></form>\n"
+			"</auth></config-auth>",
+			browser_mode, escaped_url, host, secret);
+		talloc_free(escaped_url);
+		talloc_free(secret_param);
+
+		if (ret < 0) {
+			str_clear(&str);
+			return -1;
+		}
+
+		oclog(ws, LOG_HTTP_DEBUG, "OIDC: sso-v2 form served");
+
+		cstp_cork(ws);
+		ret = cstp_printf(ws, "HTTP/1.%u 200 OK\r\n", http_ver);
+		if (ret >= 0)
+			ret = cstp_puts(
+				ws,
+				"Content-Type: text/xml; charset=utf-8\r\n");
+		if (ret >= 0)
+			ret = cstp_printf(ws, "Content-Length: %d\r\n",
+					  (int)str.length);
+		if (ret >= 0)
+			ret = cstp_puts(ws, "X-Transcend-Version: 1\r\n\r\n");
+		if (ret >= 0)
+			ret = cstp_send(ws, (char *)str.data, str.length);
+		if (ret >= 0)
+			ret = cstp_uncork(ws);
+
+		str_clear(&str);
+		return ret;
+	}
+#endif
 
 	if (ws->req.user_agent_type == AGENT_OPENCONNECT_V3) {
 		/* certain v2.x modified clients require a different auth_id
@@ -419,7 +653,7 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 		}
 
 		/* send groups */
-		if (WSRCONFIG(ws)->n_group_list > 0 ||
+		if (WSRCONFIG(ws)->n_select_groups > 0 ||
 		    ws->cert_groups_size > 0) {
 			ret = str_append_str(
 				&str,
@@ -463,11 +697,14 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 				for (i = 0; i < ws->cert_groups_size; i++) {
 					dup = 0;
 					for (j = 0;
-					     j < WSRCONFIG(ws)->n_group_list;
+					     j < WSRCONFIG(ws)->n_select_groups;
 					     j++) {
 						if (strcmp(ws->cert_groups[i],
-							   WSRCONFIG(ws)->group_list
-								   [j]) == 0) {
+							   WSRCONFIG(ws)
+								   ->select_groups
+									   [j]
+								   ->name) ==
+						    0) {
 							dup = 1;
 							break;
 						}
@@ -493,13 +730,13 @@ int get_auth_handler2(worker_st *ws, unsigned int http_ver, const char *pmsg,
 
 			/* we send a list of possible groups only if user is not forcing group e.g. by url to disable dialog on client side */
 			if (ws->groupname_url_forced == 0) {
-				for (i = 0; i < WSRCONFIG(ws)->n_group_list;
+				for (i = 0; i < WSRCONFIG(ws)->n_select_groups;
 				     i++) {
 					if (ws->groupname[0] != 0 &&
 					    strcmp(ws->groupname,
 						   WSRCONFIG(ws)
-							   ->group_list[i]) ==
-						    0)
+							   ->select_groups[i]
+							   ->name) == 0)
 						continue;
 
 					ret = append_group_idx(ws, &str, i);
@@ -722,20 +959,6 @@ fail:
 	return ret;
 }
 
-static unsigned int check_if_default_route(char **routes,
-					   unsigned int routes_size)
-{
-	unsigned int i;
-
-	for (i = 0; i < routes_size; i++) {
-		if (strcmp(routes[i], "default") == 0 ||
-		    strcmp(routes[i], "0.0.0.0/0") == 0)
-			return 1;
-	}
-
-	return 0;
-}
-
 /* auth reply from main process */
 static int recv_cookie_auth_reply(worker_st *ws)
 {
@@ -852,11 +1075,6 @@ static int recv_cookie_auth_reply(worker_st *ws)
 
 			if (msg->config->has_no_udp)
 				WSRCONFIG(ws)->no_udp = msg->config->no_udp;
-
-			/* routes */
-			if (check_if_default_route(msg->config->routes,
-						   msg->config->n_routes))
-				ws->default_route = 1;
 		} else {
 			oclog(ws, LOG_ERR, "error in received message");
 			ret = ERR_AUTH_FAIL;
@@ -909,6 +1127,31 @@ int connect_to_secmod(worker_st *ws)
 		return -1;
 	}
 	return sd;
+}
+
+/*
+ * Connect to the sec-mod instance with the given index, and use it for the
+ * rest of the session: that is the one which holds the state of the session.
+ * The index must be the one of an instance, below 'secmod_count'.
+ */
+int connect_to_specific_secmod(worker_st *ws,
+			       unsigned int sec_mod_instance_index)
+{
+	if (sec_mod_instance_index >= ws->secmod_count) {
+		oclog(ws, LOG_ERR, "there is no sec-mod instance %u",
+		      sec_mod_instance_index);
+		return -1;
+	}
+
+	if (sec_mod_instance_addr(ws->secmod_socket_base,
+				  sec_mod_instance_index, &ws->secmod_addr,
+				  &ws->secmod_addr_len) < 0) {
+		oclog(ws, LOG_ERR, "cannot address sec-mod instance %u",
+		      sec_mod_instance_index);
+		return -1;
+	}
+
+	return connect_to_secmod(ws);
 }
 
 int recv_auth_reply(worker_st *ws, int sd, char **txt, unsigned int *pcounter)
@@ -1005,14 +1248,6 @@ int get_cert_info(worker_st *ws)
 	const gnutls_datum_t *cert;
 	unsigned int ncerts;
 	int ret;
-
-	if (ws->session == NULL) {
-		/* if info has been passed using proxy protocol */
-		if (ws->cert_username[0] != 0)
-			return 0;
-		else
-			return -1;
-	}
 
 	/* this is superfluous. Verification has already been performed
 	 * during handshake. */
@@ -1586,6 +1821,95 @@ cleanup:
 #define MSG_NO_CERT_ERROR "No certificate"
 #define MSG_NO_PASSWORD_ERROR "No password"
 
+#ifdef SUPPORT_OIDC_AUTH
+/*
+ * Complete a browser login: the client presents the token the browser
+ * login handed to it, and sec-mod turns it into the session identity.
+ */
+int oidc_complete_auth(worker_st *ws, unsigned int http_ver, const char *token)
+{
+	SecAuthInitMsg ireq = SEC_AUTH_INIT_MSG__INIT;
+	const char *reason = "Authentication failed";
+	char *msg = NULL;
+	unsigned int pcounter = 0;
+	unsigned int sec_mod_instance_index;
+	int ret, sd = -1;
+
+	ireq.auth_type = AUTH_TYPE_OIDC;
+	ireq.user_name = "";
+	ireq.oidc_token = (char *)token;
+
+	if (ws->groupname[0] != 0)
+		ireq.group_name = ws->groupname;
+
+	ireq.vhost = ws->vhost->name;
+	ireq.remote_ip = ws->remote_ip_str;
+	ireq.orig_remote_ip = ws->orig_remote_ip_str;
+	ireq.our_ip = ws->our_ip_str;
+	ireq.session_start_time = ws->session_start_time;
+	ireq.hmac.data = (uint8_t *)ws->sec_auth_init_hmac;
+	ireq.hmac.len = sizeof(ws->sec_auth_init_hmac);
+
+	if (ws->req.user_agent[0] != 0)
+		ireq.user_agent = ws->req.user_agent;
+	if (ws->req.devtype[0] != 0)
+		ireq.device_type = ws->req.devtype;
+	if (ws->req.devplatform[0] != 0)
+		ireq.device_platform = ws->req.devplatform;
+
+	/* the session is created on the instance which holds the login */
+	if (!oidc_value_sec_mod_instance_index(token,
+					       &sec_mod_instance_index)) {
+		oclog(ws, LOG_INFO, "the presented token names no instance");
+		goto fail;
+	}
+
+	sd = connect_to_specific_secmod(ws, sec_mod_instance_index);
+	if (sd == -1) {
+		reason = MSG_INTERNAL_ERROR;
+		oclog(ws, LOG_ERR, "failed connecting to sec mod");
+		goto fail;
+	}
+
+	ret = send_msg_to_secmod(
+		ws, sd, CMD_SEC_AUTH_INIT, &ireq,
+		(pack_size_func)sec_auth_init_msg__get_packed_size,
+		(pack_func)sec_auth_init_msg__pack);
+	if (ret < 0) {
+		reason = MSG_INTERNAL_ERROR;
+		oclog(ws, LOG_ERR, "failed sending auth init to sec mod");
+		goto fail;
+	}
+
+	ret = recv_auth_reply(ws, sd, &msg, &pcounter);
+	close(sd);
+	sd = -1;
+
+	if (ret < 0) {
+		oclog(ws, LOG_INFO, "OIDC authentication failed");
+		goto fail;
+	}
+
+	oclog(ws, LOG_HTTP_DEBUG, "user '%s' obtained cookie", ws->username);
+	ws->auth_state = S_AUTH_COOKIE;
+
+	ret = post_common_handler(ws, http_ver, msg);
+	talloc_free(msg);
+	return ret;
+
+fail:
+	if (sd != -1)
+		close(sd);
+	talloc_free(msg);
+	oclog(ws, LOG_HTTP_DEBUG, "HTTP sending: 401 Unauthorized");
+	cstp_printf(ws, "HTTP/1.%u 401 %s\r\nContent-Length: 0\r\n\r\n",
+		    http_ver, reason);
+	cstp_fatal_close(ws, GNUTLS_A_ACCESS_DENIED);
+	exit_worker(ws);
+	return -1;
+}
+#endif
+
 int post_auth_handler(worker_st *ws, unsigned int http_ver)
 {
 	int ret = -1, sd = -1;
@@ -1666,6 +1990,32 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 
 #ifdef SUPPORT_OIDC_AUTH
 		if (ws->selected_auth->type & AUTH_TYPE_OIDC) {
+			char *sso_token = NULL;
+
+			/*
+			 * The client returns the token it picked up once the
+			 * browser leg finished; sec-mod has the identity
+			 * waiting under it.
+			 */
+			if (parse_reply(ws, req->body, req->body_length,
+					"sso-token", sizeof("sso-token") - 1,
+					NULL, 0, &sso_token) == 0 &&
+			    sso_token != NULL && sso_token[0] != 0) {
+				ret = oidc_complete_auth(ws, http_ver,
+							 sso_token);
+				talloc_free(sso_token);
+				return ret;
+			}
+			talloc_free(sso_token);
+
+			/*
+			 * Clients which announce the single-sign-on-v2
+			 * capability and present no bearer token complete the
+			 * login in a browser; serve them the sso-v2 form.
+			 */
+			if (oidc_wants_browser_login(ws))
+				return get_auth_handler(ws, http_ver);
+
 			if (req->authorization == NULL ||
 			    req->authorization_size == 0)
 				return bearer_auth_handler(ws, http_ver);
@@ -1774,11 +2124,18 @@ int post_auth_handler(worker_st *ws, unsigned int http_ver)
 			if (def_group == 0 && ws->cert_groups_size > 0 &&
 			    ws->groupname[0] == 0 &&
 			    unlisted_groupname[0] == 0) {
+				if (auto_select_cert_group(ws) == 0) {
+					oclog(ws, LOG_HTTP_DEBUG,
+					      "user has not selected a group");
+					return get_auth_handler2(
+						ws, http_ver,
+						"Please select your group.", 0);
+				}
+
 				oclog(ws, LOG_HTTP_DEBUG,
-				      "user has not selected a group");
-				return get_auth_handler2(
-					ws, http_ver,
-					"Please select your group.", 0);
+				      "auto-selected certificate group '%s'",
+				      ws->groupname);
+				ireq.group_name = ws->groupname;
 			}
 
 			ireq.tls_auth_ok = ws->cert_auth_ok;

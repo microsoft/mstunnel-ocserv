@@ -20,7 +20,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include <config.h>
+#include "config.h"
 #include <stdbool.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -30,12 +30,12 @@
 #include <errno.h>
 #include <signal.h>
 #include <ctype.h>
-#include <ctl.h>
-#include <ctl.pb-c.h>
-#include <occtl/occtl.h>
-#include <common.h>
+#include "occtl/ctl.h"
+#include "ctl.pb-c.h"
+#include "occtl/occtl.h"
+#include "common/common.h"
 #include <arpa/inet.h>
-#include <system.h>
+#include "common/system.h"
 #include <termios.h>
 #include <unistd.h>
 #include <sys/select.h>
@@ -45,10 +45,10 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <assert.h>
-#include <ccan/str/hex/hex.h>
+#include "ccan/str/hex/hex.h"
 #include "geoip.h"
-#include <vpn.h>
-#include <base64-helper.h>
+#include "vpn.h"
+#include "common/base64-helper.h"
 
 /* In JSON output include fields which were no longer available after 0.11.7
  */
@@ -241,8 +241,9 @@ int handle_status_cmd(struct unix_ctx *ctx, const char *arg,
 				   rep->status != 0 ? "online" : "error", 1);
 		print_single_value_int(stdout, params, "Server PID", rep->pid,
 				       1);
-		print_single_value_int(stdout, params, "Sec-mod PID",
-				       rep->sec_mod_pids[0], 1);
+		if (rep->n_sec_mod_pids > 0)
+			print_single_value_int(stdout, params, "Sec-mod PID",
+					       rep->sec_mod_pids[0], 1);
 		print_single_value_int(stdout, params, "Sec-mod instance count",
 				       rep->n_sec_mod_pids, 1);
 
@@ -564,6 +565,19 @@ cleanup:
 	return ret;
 }
 
+static bool username_req_fits(const UsernameReq *req)
+{
+	size_t size = username_req__get_packed_size(req);
+
+	if (size <= CTL_MAX_REQUEST_SIZE)
+		return true;
+
+	fprintf(stderr,
+		"the user name is too long: the request would be %zu bytes, the server accepts at most %u\n",
+		size, (unsigned int)CTL_MAX_REQUEST_SIZE);
+	return false;
+}
+
 int handle_disconnect_user_cmd(struct unix_ctx *ctx, const char *arg,
 			       cmd_params_st *params)
 {
@@ -580,9 +594,11 @@ int handle_disconnect_user_cmd(struct unix_ctx *ctx, const char *arg,
 		return 1;
 	}
 
-	init_reply(&raw);
-
 	req.username = (void *)arg;
+	if (!username_req_fits(&req))
+		return 1;
+
+	init_reply(&raw);
 
 	ret = send_cmd(ctx, CTL_CMD_DISCONNECT_NAME, &req,
 		       (pack_size_func)username_req__get_packed_size,
@@ -690,9 +706,11 @@ int handle_terminate_user_cmd(struct unix_ctx *ctx, const char *arg,
 		return 1;
 	}
 
-	init_reply(&raw);
-
 	req.username = (void *)arg;
+	if (!username_req_fits(&req))
+		return 1;
+
+	init_reply(&raw);
 
 	ret = send_cmd(ctx, CTL_CMD_TERMINATE_USER, &req,
 		       (pack_size_func)username_req__get_packed_size,
@@ -1100,6 +1118,7 @@ static void session_list(struct unix_ctx *ctx, SecmListCookiesReplyMsg *rep,
 	struct tm *tm, _tm;
 	char str_since[65];
 	const char *sid;
+	bool header_printed = false;
 
 	session_entries_clear();
 
@@ -1115,8 +1134,8 @@ static void session_list(struct unix_ctx *ctx, SecmListCookiesReplyMsg *rep,
 			if (username == NULL || username[0] == 0)
 				username = NO_USER;
 
-			/* add header */
-			if (i == 0) {
+			if (!header_printed) {
+				header_printed = true;
 				fprintf(out, "%6s %8s %8s %14s %24s %8s %8s\n",
 					"session", "user", "vhost", "ip",
 					"user agent", "created", "status");
@@ -1217,9 +1236,8 @@ int handle_show_session_cmd(struct unix_ctx *ctx, const char *arg,
 	if (rep == NULL)
 		goto error;
 
-	session_info_cmd(ctx, rep, out, params, sid, 0);
-
-	ret = 0;
+	/* 2 when no session matches, as for show user / show id */
+	ret = session_info_cmd(ctx, rep, out, params, sid, 0);
 	goto cleanup;
 
 error:
@@ -1771,7 +1789,11 @@ static int session_info_cmd(void *ctx, SecmListCookiesReplyMsg *args, FILE *out,
 			      args->cookies[i]->safe_id.len, 1);
 		session_entries_add(ctx, sid);
 
-		if (lsid && strncmp(sid, lsid, match_len) != 0)
+		/* match against the full ID, so that both the short ID and
+		 * the full one printed by --json select the session */
+		if (lsid && (args->cookies[i]->safe_id.len < match_len ||
+			     memcmp(args->cookies[i]->safe_id.data, lsid,
+				    match_len) != 0))
 			continue;
 
 		vis[n_visible++] = i;
@@ -1934,9 +1956,11 @@ int handle_show_user_cmd(struct unix_ctx *ctx, const char *arg,
 		return 1;
 	}
 
-	init_reply(&raw);
-
 	req.username = (void *)arg;
+	if (!username_req_fits(&req))
+		return 1;
+
+	init_reply(&raw);
 
 	ret = send_cmd(ctx, CTL_CMD_USER_INFO, &req,
 		       (pack_size_func)username_req__get_packed_size,
@@ -1970,6 +1994,12 @@ static void dummy_sighandler(int signo)
 {
 }
 
+/* main closes the event connection of all but one listener; occtl cannot
+ * tell that from a server shutting down */
+#define EVENTS_CLOSED_MSG                                                   \
+	"events: server closed the connection; the server sends events to " \
+	"one listener at a time, so another 'show events' may be running\n"
+
 int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 		      cmd_params_st *params)
 {
@@ -1985,6 +2015,8 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 
 	PROTOBUF_ALLOCATOR(pa, ctx);
 	struct termios tio_old, tio_new;
+	bool have_tty;
+	bool watch_stdin = true;
 	SIGHANDLER_T old_sighandler;
 	fd_set rfds;
 
@@ -2008,17 +2040,20 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 	fputs("Press 'q' or CTRL+C to quit\n\n", stdout);
 
 	old_sighandler = ocsignal(SIGINT, dummy_sighandler);
-	tcgetattr(STDIN_FILENO, &tio_old);
-	tio_new = tio_old;
-	tio_new.c_lflag &= ~(ICANON | ECHO);
-	tcsetattr(STDIN_FILENO, TCSANOW, &tio_new);
+	have_tty = (tcgetattr(STDIN_FILENO, &tio_old) == 0);
+	if (have_tty) {
+		tio_new = tio_old;
+		tio_new.c_lflag &= ~(ICANON | ECHO);
+		tcsetattr(STDIN_FILENO, TCSANOW, &tio_new);
+	}
 
 	/* start listening for updates */
 	while (1) {
 		FD_ZERO(&rfds);
 #ifndef __clang_analyzer__
 		/* for some reason this confuses the clang static analyzer */
-		FD_SET(STDIN_FILENO, &rfds);
+		if (watch_stdin)
+			FD_SET(STDIN_FILENO, &rfds);
 #endif
 		FD_SET(ctx->fd, &rfds);
 
@@ -2037,12 +2072,17 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 			break;
 		}
 
-		if (FD_ISSET(STDIN_FILENO, &rfds)) {
+		if (watch_stdin && FD_ISSET(STDIN_FILENO, &rfds)) {
 			ret = getchar();
 			if (ret == 'q' || ret == 'Q') {
 				ret = 0;
 				break;
 			}
+			/* without input (e.g. under nohup or as a service) keep
+			 * printing updates, but stop polling stdin, which would
+			 * stay readable at end of file */
+			if (ret == EOF)
+				watch_stdin = false;
 		}
 
 		if (!FD_ISSET(ctx->fd, &rfds))
@@ -2051,18 +2091,18 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 		assert(sizeof(header) == 1 + sizeof(slength));
 		ret = force_read_timeout(ctx->fd, header, 1 + sizeof(slength),
 					 DEFAULT_TIMEOUT);
+		/* force_read_timeout() reports end of file as ENOENT */
+		if (ret == -1 && errno == ENOENT) {
+			fputs(EVENTS_CLOSED_MSG, stderr);
+			ret = 0;
+			break;
+		}
+
 		if (ret == -1) {
 			int e = errno;
 
 			fprintf(stderr, "events: read1: %s\n", strerror(e));
 			ret = -1;
-			break;
-		}
-
-		if (ret == 0) {
-			fprintf(stderr,
-				"events: server closed the connection\n");
-			ret = 0;
 			break;
 		}
 
@@ -2091,7 +2131,14 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 			break;
 		}
 
-		ret = force_read(ctx->fd, data, data_size);
+		ret = force_read_timeout(ctx->fd, data, data_size,
+					 DEFAULT_TIMEOUT);
+		if (ret == -1 && errno == ENOENT) {
+			fputs(EVENTS_CLOSED_MSG, stderr);
+			ret = 0;
+			break;
+		}
+
 		if (ret == -1) {
 			int e = errno;
 
@@ -2102,10 +2149,17 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 
 		/* parse and print */
 		rep2 = top_update_rep__unpack(&pa, data_size, data);
-		if (rep2 == NULL)
-			goto error;
+		talloc_free(data);
+		data = NULL;
+		if (rep2 == NULL) {
+			fprintf(stderr, "events: could not parse an update\n");
+			ret = -1;
+			break;
+		}
 
-		if (HAVE_JSON(params)) {
+		if (rep2->user == NULL || rep2->user->n_user == 0) {
+			/* an update about no user carries nothing to print */
+		} else if (HAVE_JSON(params)) {
 			common_info_cmd(rep2->user, stdout, params);
 		} else {
 			if (rep2->connected) {
@@ -2145,8 +2199,11 @@ int handle_events_cmd(struct unix_ctx *ctx, const char *arg,
 		rep2 = NULL;
 	}
 
-	tcsetattr(STDIN_FILENO, TCSANOW, &tio_old);
+	if (have_tty)
+		tcsetattr(STDIN_FILENO, TCSANOW, &tio_old);
 	ocsignal(SIGINT, old_sighandler);
+	if (ret < 0)
+		ret = 1;
 	goto cleanup;
 
 error:
