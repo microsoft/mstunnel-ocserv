@@ -154,8 +154,16 @@ claim_session() {
 }
 
 list_sessions() {
-	timeout 10 ${OCCTL} -s ${OCCTL_SOCKET}.occtl --json show sessions all \
-		>$1
+	# The control socket checks the real peer UID, not the server's wrapped UID.
+	if test "${OCCTL_TEST_SUDO:-0}" = 1 && test "$(id -u)" != 0; then
+		timeout 10 sudo -n "${OCCTL}" -s "${OCCTL_SOCKET}.occtl" \
+			--json show sessions all >"$1" ||
+			fail "$PID" "Could not list sessions over the control socket"
+	else
+		timeout 10 "${OCCTL}" -s "${OCCTL_SOCKET}.occtl" \
+			--json show sessions all >"$1" ||
+			fail "$PID" "Could not list sessions over the control socket"
+	fi
 }
 
 # The group of the one session created between the two listings; "?" when
