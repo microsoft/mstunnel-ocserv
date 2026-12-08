@@ -2,6 +2,8 @@
 /* Copyright (C) 2026 Microsoft Corporation */
 
 #include <config.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <string.h>
 #include <poll.h>
@@ -17,6 +19,7 @@ static str_st messages;
 static unsigned int writes, uncorks, exits, alerts;
 static unsigned int fail_write;
 static int fail_uncork;
+static pid_t test_pid, secmod_pid;
 static char socket_dir[] = "/tmp/ocserv-tunnel-XXXXXX";
 static char socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 
@@ -173,7 +176,7 @@ static void check_health(void)
 				       AUTH_TYPE_USERNAME_PASS };
 	unsigned int i, state, version;
 
-	for (i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+	for (i = 0; i < (sizeof(types) / sizeof(types[0])); i++) {
 		for (state = S_AUTH_INACTIVE; state <= S_AUTH_REQ; state++) {
 			for (version = 0; version <= 1; version++) {
 				worker_st *ws = new_worker(types[i], true);
@@ -218,7 +221,7 @@ static void check_login_forms(void)
 					AGENT_ANYCONNECT };
 	unsigned int i, state;
 
-	for (i = 0; i < sizeof(agents) / sizeof(agents[0]); i++) {
+	for (i = 0; i < (sizeof(agents) / sizeof(agents[0])); i++) {
 		for (state = S_AUTH_INACTIVE; state <= S_AUTH_REQ; state++) {
 			worker_st *ws = new_worker(
 				AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS, true);
@@ -270,7 +273,7 @@ static void check_rejected_schemes(int listener)
 				  "Bearer\ttoken" };
 	unsigned int i;
 
-	for (i = 0; i < sizeof(headers) / sizeof(headers[0]); i++) {
+	for (i = 0; i < (sizeof(headers) / sizeof(headers[0])); i++) {
 		worker_st *ws = new_worker(
 			AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS, true);
 		struct pollfd pfd = { .fd = listener, .events = POLLIN };
@@ -306,6 +309,7 @@ static pid_t start_secmod(int listener, const char *expected, unsigned int type,
 {
 	pid_t pid;
 
+	CHECK(secmod_pid == 0, "previous sec-mod child was not reaped");
 	fflush(stdout);
 	pid = fork();
 	CHECK(pid >= 0, "fork failed");
@@ -348,7 +352,23 @@ static pid_t start_secmod(int listener, const char *expected, unsigned int type,
 		close(fd);
 		_exit(0);
 	}
+	secmod_pid = pid;
 	return pid;
+}
+
+static void wait_secmod(pid_t pid)
+{
+	int status = 0;
+	pid_t result;
+
+	do {
+		result = waitpid(pid, &status, 0);
+	} while ((result < 0) && (errno == EINTR));
+	if (result == pid)
+		secmod_pid = 0;
+	CHECK(result == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+	      "sec-mod request verification failed: pid=%ld result=%ld status=%d",
+	      (long)pid, (long)result, status);
 }
 
 static void check_token_forwarding(int listener)
@@ -361,13 +381,12 @@ static void check_token_forwarding(int listener)
 	memset(long_token, 'a', sizeof(long_token) - 1);
 	memcpy(long_token, "Bearer ", 7);
 	long_token[sizeof(long_token) - 1] = 0;
-	for (i = 0; i < sizeof(headers) / sizeof(headers[0]); i++) {
+	for (i = 0; i < (sizeof(headers) / sizeof(headers[0])); i++) {
 		for (success = 0; success <= 1; success++) {
 			worker_st *ws = new_worker(
 				AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS, true);
 			pid_t pid = start_secmod(listener, headers[i],
 						 AUTH_TYPE_PAM, success);
-			int status = 0;
 
 			printf("token forwarding: scheme case=%u success=%u\n",
 			       i, success);
@@ -381,11 +400,7 @@ static void check_token_forwarding(int listener)
 			}
 			CHECK(post_auth_handler(ws, 1) >= 0,
 			      "token handler failed");
-			CHECK(waitpid(pid, &status, 0) == pid &&
-				      WIFEXITED(status) &&
-				      WEXITSTATUS(status) == 0,
-			      "sec-mod request verification failed: status=%d",
-			      status);
+			wait_secmod(pid);
 			if (success) {
 				response_body("HTTP/1.1 200 OK\r\n");
 				CHECK(ws->cookie_set &&
@@ -418,7 +433,6 @@ static void check_password_mode(int listener)
 		new_worker(AUTH_TYPE_PAM | AUTH_TYPE_USERNAME_PASS, false);
 	pid_t pid = start_secmod(listener, "password-user",
 				 AUTH_TYPE_USERNAME_PASS, true);
-	int status = 0;
 
 	ws->req.authorization = "Basic ignored-in-password-mode";
 	ws->req.authorization_size = strlen(ws->req.authorization);
@@ -426,9 +440,7 @@ static void check_password_mode(int listener)
 	ws->req.body_length = strlen(ws->req.body);
 	CHECK(post_auth_handler(ws, 1) == 0,
 	      "username/password mode was gated by Bearer check");
-	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
-		      WEXITSTATUS(status) == 0,
-	      "password-mode request failed: status=%d", status);
+	wait_secmod(pid);
 	CHECK(ws->cookie_set,
 	      "password mode no longer accepts sec-mod success");
 	talloc_free(ws);
@@ -459,6 +471,19 @@ static void check_write_failures(void)
 
 static void cleanup_socket(void)
 {
+	pid_t result;
+
+	if (getpid() != test_pid)
+		return;
+	if (secmod_pid > 0) {
+		if ((kill(secmod_pid, SIGKILL) < 0) && (errno != ESRCH))
+			perror("could not terminate test sec-mod child");
+		do {
+			result = waitpid(secmod_pid, NULL, 0);
+		} while ((result < 0) && (errno == EINTR));
+		if ((result < 0) && (errno != ECHILD))
+			perror("could not reap test sec-mod child");
+	}
 	unlink(socket_path);
 	rmdir(socket_dir);
 }
@@ -468,6 +493,7 @@ int main(void)
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
 	int listener;
 
+	test_pid = getpid();
 	str_init(&response, NULL);
 	str_init(&messages, NULL);
 	CHECK(mkdtemp(socket_dir) != NULL, "could not create socket directory");

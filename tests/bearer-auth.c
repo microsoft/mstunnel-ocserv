@@ -36,7 +36,7 @@ int main(void)
 	const char bounded[] = { 'B', 'e', 'a', 'r', 'e', 'r', ' ', 't' };
 	size_t i;
 
-	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+	for (i = 0; i < (sizeof(cases) / sizeof(cases[0])); i++) {
 		const char *header = cases[i].authorization;
 		size_t size = header ? strlen(header) : 0;
 		bool actual = http_auth_is_bearer(header, size) != 0;
