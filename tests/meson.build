@@ -59,7 +59,8 @@ foreach name, cfg : unit_tests
     dependencies: test_base_deps,
     include_directories: test_inc,
   )
-  test(name, exe, env: test_env, workdir: test_workdir, timeout: cfg['timeout'])
+  test(name, exe, env: test_env, workdir: test_workdir, timeout: cfg['timeout'],
+    suite: name == 'bearer-auth' ? ['tunnel-regression'] : [])
 endforeach
 
 # geo-lookup: occtl's location lookup against databases generated from
@@ -102,10 +103,26 @@ config_inherit_exe = executable('config-inherit', 'config-inherit.c',
 test('config-inherit', config_inherit_exe,
   env: test_env, workdir: test_workdir, timeout: 30)
 
-# pam-guard-page: verifies that the PROT_NONE guard page beneath the PCL
-# coroutine stack converts a stack overflow into a crash (#619, #657).
-# Linux only; returns 77 (skip) on other platforms.
 if pam_dep.found()
+  tunnel_worker_auth_exe = executable('tunnel-worker-auth',
+    ['tunnel-worker-auth.c', '../src/worker-auth.c', '../src/str.c', '../src/html.c'],
+    dependencies: test_base_deps + [gnutls_dep],
+    include_directories: test_inc,
+  )
+  test('tunnel-worker-auth', tunnel_worker_auth_exe,
+    suite: 'tunnel-regression', env: test_env, workdir: test_workdir, timeout: 30)
+
+  tunnel_pam_token_exe = executable('tunnel-pam-token',
+    ['tunnel-pam-token.c', '../src/auth/pam.c', '../src/auth-unix.c',
+     '../src/subconfig.c', '../src/str.c'],
+    dependencies: test_base_deps + [gnutls_dep, pam_dep, pcl_dep],
+    include_directories: test_inc,
+  )
+  test('tunnel-pam-token', tunnel_pam_token_exe,
+    suite: 'tunnel-regression', env: test_env, workdir: test_workdir, timeout: 30)
+
+  # Verifies that the PROT_NONE guard page beneath the PCL coroutine stack
+  # converts a stack overflow into a crash (#619, #657). Linux only.
   pam_guard_page_exe = executable('pam-guard-page', 'pam-guard-page.c',
     dependencies: test_base_deps + [pcl_dep],
     include_directories: test_inc,
