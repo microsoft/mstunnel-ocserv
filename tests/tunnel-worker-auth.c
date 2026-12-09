@@ -164,8 +164,10 @@ static const char *response_body(const char *status)
 	      http);
 	CHECK(sscanf(length, "\r\nContent-Length: %u", &size) == 1,
 	      "invalid Content-Length: %s", http);
-	CHECK(size == strlen(body), "Content-Length %u != body length %zu: %s",
-	      size, strlen(body), body);
+	size_t body_size = response.length - (size_t)(body - http);
+	CHECK(size == body_size,
+	      "Content-Length %u != captured body length %zu: %s", size,
+	      body_size, body);
 	return body;
 }
 
