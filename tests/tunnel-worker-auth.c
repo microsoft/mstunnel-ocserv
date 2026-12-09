@@ -419,10 +419,12 @@ static void check_token_forwarding(int listener)
 					      alerts == 1,
 				      "rejected token granted a cookie or kept auth open");
 			}
-			CHECK(strstr((char *)response.data, headers[i]) ==
+			CHECK(strstr((char *)response.data,
+				     headers[i] + (sizeof("Bearer ") - 1)) ==
 					      NULL &&
 				      strstr((char *)messages.data,
-					     headers[i]) == NULL,
+					     headers[i] + (sizeof("Bearer ") - 1)) ==
+					      NULL,
 			      "authorization token leaked into HTTP response or worker logs");
 			talloc_free(ws);
 		}
