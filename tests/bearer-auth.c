@@ -7,36 +7,52 @@
  * (at your option) any later version.
  */
 
-#include <assert.h>
+#include <stdbool.h>
 #include <string.h>
 
 #include "../src/http-auth.h"
-
-static void assert_bearer(const char *authorization)
-{
-	assert(http_auth_is_bearer(authorization, strlen(authorization)) != 0);
-}
-
-static void assert_not_bearer(const char *authorization)
-{
-	size_t size = authorization == NULL ? 0 : strlen(authorization);
-
-	assert(http_auth_is_bearer(authorization, size) == 0);
-}
+#include "tunnel-test.h"
 
 int main(void)
 {
-	assert_bearer("Bearer token");
-	assert_bearer("bearer token");
-	assert_bearer("BEARER token");
+	const struct {
+		const char *authorization;
+		bool expected;
+	} cases[] = {
+		{ NULL, false },
+		{ "", false },
+		{ "Bearer", false },
+		{ "Bearer ", false },
+		{ "Basic token", false },
+		{ "Negotiate token", false },
+		{ "BearerToken", false },
+		{ " Bearer token", false },
+		{ "Bearer\ttoken", false },
+		{ "Bearer token", true },
+		{ "bearer token", true },
+		{ "BEARER token", true },
+		{ "bEaReR opaque+/=token", true },
+	};
+	const char bounded[] = { 'B', 'e', 'a', 'r', 'e', 'r', ' ', 't' };
+	size_t i;
 
-	assert_not_bearer(NULL);
-	assert_not_bearer("");
-	assert_not_bearer("Bearer");
-	assert_not_bearer("Bearer ");
-	assert_not_bearer("Basic token");
-	assert_not_bearer("Negotiate token");
-	assert_not_bearer("BearerToken");
+	for (i = 0; i < (sizeof(cases) / sizeof(cases[0])); i++) {
+		const char *header = cases[i].authorization;
+		size_t size = header ? strlen(header) : 0;
+		bool actual = http_auth_is_bearer(header, size) != 0;
+
+		CHECK(actual == cases[i].expected,
+		      "authorization case %zu: expected Bearer=%d, got %d", i,
+		      cases[i].expected, actual);
+	}
+	for (i = 0; i < sizeof(bounded); i++) {
+		CHECK(!http_auth_is_bearer(bounded, i),
+		      "incomplete authorization of length %zu was accepted", i);
+	}
+	CHECK(http_auth_is_bearer(bounded, sizeof(bounded)),
+	      "valid length-delimited authorization required a NUL terminator");
+	CHECK(!http_auth_is_bearer(NULL, sizeof(bounded)),
+	      "NULL authorization with nonzero length was accepted");
 
 	return 0;
 }
