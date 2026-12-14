@@ -37,6 +37,7 @@
 #include "common/common.h"
 #include "main.h"
 #include "sec-mod.h"
+#include "sec-mod-heap.h"
 #include "tlslib.h"
 #include "ipc.pb-c.h"
 #include "sec-mod-sup-config.h"
@@ -749,6 +750,10 @@ static void check_other_work(sec_mod_st *sec)
 		seclog(sec, LOG_DEBUG, "performing maintenance");
 		cleanup_client_entries(sec);
 		expire_tls_sessions(sec);
+		if (sec_mod_reclaim_idle_heap(sec_mod_client_db_elems(sec),
+					      sec->tls_db.entries) != 0)
+			seclog(sec, LOG_DEBUG,
+			       "released unused libc heap pages");
 		send_stats_to_main(sec);
 		seclog(sec, LOG_DEBUG, "active sessions %d",
 		       sec_mod_client_db_elems(sec));

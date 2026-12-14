@@ -440,6 +440,31 @@ mock module with a counting `auth_deinit`; call
 entry, including entries that never reached `PS_AUTH_COMPLETED`.
 **Links:** —
 
+### REQ-SECMOD-TEARDOWN-002 — Idle maintenance reclaims unused libc pages
+
+**Requirement:** After normal client-entry cleanup and TLS-session expiry,
+sec-mod MUST attempt `malloc_trim(0)` once per maintenance cycle when
+`HAVE_MALLOC_TRIM` is available and both databases are empty. It MUST NOT
+make this maintenance-time trim call while either database contains
+entries. Reclamation MUST NOT alter session or cookie expiry, add a
+timer/thread, or treat a zero return from `malloc_trim` as an error.
+Platforms without `HAVE_MALLOC_TRIM` MUST retain their existing behavior.
+This returns only allocator-reclaimable pages; it does not promise to
+release live authentication/runtime allocations or restore cold RSS.
+**Strength:** MUST
+**Status:** DERIVED
+**Source:** src/sec-mod.c `check_other_work()`;
+src/sec-mod-heap.h `sec_mod_reclaim_idle_heap()`
+**Acceptance:** positive, local, `tests/test-idle-heap-reclaim.py` — in
+an isolated test daemon with no clients, retain a touched 8 MiB libc
+allocation after startup and confirm idle maintenance returns at least
+6 MiB while preserving a live allocation. Negative, local,
+`tests/sec-mod-heap.c` — a counting allocator mock confirms no trim with
+client or TLS entries, and a zero trim result remains nonfatal.
+`tests/sec-mod-heap-no-trim` also exercises the unsupported-platform
+no-op without including or calling the allocator API.
+**Links:** REQ-SECMOD-SESSION-002, REQ-SECMOD-SESSION-003
+
 ## Completeness notes
 
 - **Vtable gap**: `auth_mod_st` fields `vhost_deinit` and `group_list` have

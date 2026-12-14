@@ -51,6 +51,8 @@ unit_tests = {
   'proxyproto-v2':  {'src': ['proxyproto-v2.c'], 'args': [], 'timeout': 30},
   'route-sanity-check': {'src': ['route-sanity-check.c'], 'args': ['-DUNDER_TEST'], 'timeout': 30},
   'sec-mod-instance': {'src': ['sec-mod-instance.c'], 'args': [], 'timeout': 30},
+  'sec-mod-heap': {'src': ['sec-mod-heap.c'], 'args': [], 'timeout': 30},
+  'sec-mod-heap-no-trim': {'src': ['sec-mod-heap.c'], 'args': ['-DTEST_WITHOUT_MALLOC_TRIM'], 'timeout': 30},
 }
 
 foreach name, cfg : unit_tests
@@ -344,6 +346,23 @@ endif
 # --------------------------------------------------------------------------
 
 if get_option('root-tests')
+  if host_machine.system() == 'linux' and python3.found() and cc.has_function('malloc_trim', prefix: '#include <malloc.h>')
+    idle_heap_shim = shared_library('idle-heap-shim', 'idle-heap-shim.c',
+      dependencies: [cc.find_library('dl', required: false)],
+      include_directories: test_inc,
+      install: false,
+    )
+    test('test-idle-heap-reclaim', python3,
+      args: [files('test-idle-heap-reclaim.py'),
+             meson.build_root() / 'src' / 'ocserv',
+             idle_heap_shim.full_path(),
+             meson.current_source_dir()],
+      env: test_env,
+      timeout: 45,
+      workdir: test_workdir,
+    )
+  endif
+
   # mptcp-shim: LD_PRELOAD library used by test-listen-mptcp to make
   # openconnect connect with Multipath TCP.
   if cc.has_header_symbol('netinet/in.h', 'IPPROTO_MPTCP')
